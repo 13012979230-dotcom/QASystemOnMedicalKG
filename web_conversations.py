@@ -118,6 +118,13 @@ class Conversations:
             raise ConversationError(str(error)) from None
         return list(replay_turns(source))
 
+    def turn(self, conversation_id, index):
+        """One recorded turn, by its position in the conversation."""
+        _, _, turns = self._read(conversation_id)
+        if type(index) is not int or not 0 <= index < len(turns):
+            raise ConversationNotFound("这一轮不存在。")
+        return turns[index]
+
     def begin(self, conversation_id, question):
         self._path(conversation_id)
         with self._lock:
@@ -171,11 +178,12 @@ def _title(turns):
 def turn_view(event, *, mode):
     """Project a recorded turn into the steps the UI renders."""
     queries = event.get("queries") if isinstance(event.get("queries"), list) else []
+    searches = event.get("searches") if isinstance(event.get("searches"), list) else []
     messages = event.get("messages")
     if mode == "agent" and isinstance(messages, list) and len(messages) > 1:
-        steps = _agent_steps(messages, queries)
+        steps = _agent_steps(messages, queries, searches)
     else:
-        steps = _request_steps(event.get("requests"), queries)
+        steps = _request_steps(event.get("requests"), queries, event.get("repair"))
     return {
         "question": event["question"],
         "status": event["status"],
@@ -187,21 +195,28 @@ def turn_view(event, *, mode):
     }
 
 
-def _request_steps(requests, queries):
-    """Workflow order: planning request, its queries, then the answer request."""
+def _request_steps(requests, queries, repair):
+    """Workflow order: planning request, its queries, an optional correction round, then the answer request."""
+    after = len(queries)
+    corrected = isinstance(repair, dict) and type(repair.get("after")) is int and 0 <= repair["after"] <= len(queries)
+    if corrected:
+        after = repair["after"]
     steps = []
     for position, request in enumerate(requests if isinstance(requests, list) else []):
         if not isinstance(request, dict):
             continue
         _add_reasoning(steps, request.get("reasoning_content"))
         if position == 0:
-            steps.extend(_query_step(query, index) for index, query in enumerate(queries))
+            steps.extend(_query_step(query, index) for index, query in enumerate(queries[:after]))
+        elif position == 1 and corrected:
+            steps.append(_repair_step(repair))
+            steps.extend(_query_step(query, index) for index, query in enumerate(queries[after:], start=after))
     return steps
 
 
-def _agent_steps(messages, queries):
-    """Each assistant message is one request; its tool calls consume the recorded queries."""
-    steps, query_index = [], 0
+def _agent_steps(messages, queries, searches):
+    """Each assistant message is one request; its tool calls consume the recorded searches and queries in order."""
+    steps, query_index, search_index = [], 0, 0
     for message in messages[1:]:
         if not isinstance(message, dict) or message.get("role") != "assistant":
             continue
@@ -209,11 +224,18 @@ def _agent_steps(messages, queries):
         calls = message.get("tool_calls")
         if not isinstance(calls, list):
             continue
-        for _ in calls:
-            if query_index >= len(queries):
-                break
-            steps.append(_query_step(queries[query_index], query_index))
-            query_index += 1
+        for call in calls:
+            function = call.get("function") if isinstance(call, dict) else None
+            if isinstance(function, dict) and function.get("name") == "search_nodes":
+                if search_index < len(searches):
+                    steps.append(_search_step(searches[search_index], search_index))
+                    search_index += 1
+            elif query_index < len(queries):
+                steps.append(_query_step(queries[query_index], query_index))
+                query_index += 1
+    for search in searches[search_index:]:
+        steps.append(_search_step(search, search_index))
+        search_index += 1
     for query in queries[query_index:]:
         steps.append(_query_step(query, query_index))
         query_index += 1
@@ -244,6 +266,32 @@ def _query_step(query, index):
     }
 
 
+def _search_step(search, index):
+    if not isinstance(search, dict):
+        search = {}
+    candidates = search.get("candidates") if isinstance(search.get("candidates"), list) else []
+    label = search.get("label")
+    return {
+        "kind": "search",
+        "index": index,
+        "keyword": search.get("keyword") if isinstance(search.get("keyword"), str) else "",
+        "label": label if isinstance(label, str) else None,
+        "candidates": [item for item in candidates if isinstance(item, dict)],
+    }
+
+
+def _repair_step(repair):
+    candidates = repair.get("candidates") if isinstance(repair.get("candidates"), dict) else {}
+    attempts = repair.get("attempts") if isinstance(repair.get("attempts"), list) else []
+    return {
+        "kind": "repair",
+        "index": 0,
+        "candidates": {key: value for key, value in candidates.items()
+                       if isinstance(key, str) and isinstance(value, list)},
+        "attempts": [item for item in attempts if isinstance(item, dict)],
+    }
+
+
 def _usage(requests):
     usage = {}
     for request in requests if isinstance(requests, list) else []:
@@ -259,12 +307,17 @@ def _usage(requests):
 
 
 class LiveTurn:
-    """Translate QA callbacks into ordered step events for the event stream."""
+    """Translate QA callbacks into ordered events for the stream.
+
+    ``step`` events carry reasoning and graph queries, ``status`` what is happening,
+    ``search`` an entity lookup, and ``text`` / ``text_end`` the answer as it arrives.
+    """
 
     def __init__(self, emit):
         self._emit = emit
         self._reasoning = 0
         self._queries = 0
+        self._searches = 0
 
     def reasoning(self, text):
         self._emit(("step", {"kind": "reasoning", "index": self._reasoning, "text": text}))
@@ -275,3 +328,16 @@ class LiveTurn:
                             "parameters": parameters,
                             "result": {"rows": result["rows"], "truncated": result["truncated"]}}))
         self._queries += 1
+
+    def search(self, keyword, label, candidates):
+        self._emit(("search", {"keyword": keyword, "label": label, "candidates": candidates}))
+        self._searches += 1
+
+    def status(self, text):
+        self._emit(("status", {"text": text}))
+
+    def text(self, delta):
+        self._emit(("text", {"delta": delta}))
+
+    def text_end(self, final):
+        self._emit(("text_end", {"final": final}))

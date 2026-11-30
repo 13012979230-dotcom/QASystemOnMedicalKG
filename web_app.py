@@ -12,18 +12,50 @@ from typing import Literal
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from openai import OpenAI
 from pydantic import BaseModel, field_validator
 
+import graph_explore
 from cypher_graph import CypherGraph, GraphQueryError
 from llm_qa import MAX_QUESTION_CHARS, QA, QAError
 from session_record import EFFORTS
 from web_conversations import ConversationError, Conversations, LiveTurn, turn_view
+from web_explore import create_explore_router
 
 _WEB_ROOT = Path(__file__).with_name("web")
 _SESSIONS = Path(__file__).with_name("sessions")
+_LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1")
+# Everything is rendered as text; this is the second line behind it. The page loads scripts
+# and styles only from this origin, and the only data: URL is the icon.
+_CSP = "default-src 'self'; img-src 'self' data:"
+
+
+class _Assets(StaticFiles):
+    """Static files the browser revalidates on every load, so an update is never hidden by a cache."""
+
+    def file_response(self, *args, **kwargs):
+        response = super().file_response(*args, **kwargs)
+        response.headers["Cache-Control"] = "no-cache"
+        response.headers["Content-Security-Policy"] = _CSP
+        return response
+
+
+def _trusted(request) -> bool:
+    """The UI is only ever served from this machine, so only this machine's own pages may call it.
+
+    Without this a page on another site could post to 127.0.0.1 and spend the DeepSeek key.
+    """
+    host = request.headers.get("host", "").lower()
+    hostname = host[1:host.find("]")] if host.startswith("[") else host.rsplit(":", 1)[0]
+    if hostname not in _LOCAL_HOSTS:
+        return False
+    origin = request.headers.get("origin")
+    if origin is not None and origin != f"{request.url.scheme}://{host}":
+        return False
+    site = request.headers.get("sec-fetch-site")
+    return site is None or site in ("same-origin", "none")
 
 
 class NewConversation(BaseModel):
@@ -45,15 +77,24 @@ class NewTurn(BaseModel):
         return value
 
 
-def create_app(*, client, graph, sessions_dir):
+def create_app(*, client, graph, sessions_dir, search=None, quiz_rng=None):
+    """``search(keyword, label=None)`` resolves colloquial names for the model; without it the
+    agent has no search tool and the workflow corrects failed queries without name hints."""
     conversations = Conversations(sessions_dir)
     app = FastAPI(title="医疗知识图谱问答", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.conversations = conversations
-    app.mount("/assets", StaticFiles(directory=_WEB_ROOT), name="assets")
+    app.mount("/assets", _Assets(directory=_WEB_ROOT), name="assets")
+    app.include_router(create_explore_router(graph, rng=quiz_rng))
+
+    @app.middleware("http")
+    async def local_only(request, call_next):
+        if not _trusted(request):
+            return JSONResponse({"detail": "只接受来自本机页面本身的请求。"}, status_code=403)
+        return await call_next(request)
 
     @app.get("/")
     def index():
-        return FileResponse(_WEB_ROOT / "index.html")
+        return FileResponse(_WEB_ROOT / "index.html", headers={"Content-Security-Policy": _CSP})
 
     @app.get("/api/config")
     def config():
@@ -86,6 +127,18 @@ def create_app(*, client, graph, sessions_dir):
             raise HTTPException(error.status, str(error)) from None
         return Response(status_code=204)
 
+    @app.get("/api/conversations/{conversation_id}/turns/{turn_index}/graph")
+    def turn_graph(conversation_id: str, turn_index: int):
+        """The subgraph behind a recorded turn, recomputed from the queries it kept."""
+        try:
+            turn = conversations.turn(conversation_id, turn_index)
+        except ConversationError as error:
+            raise HTTPException(error.status, str(error)) from None
+        try:
+            return {"graph": graph_explore.evidence_graph(graph, turn.get("queries"))}
+        except GraphQueryError as error:
+            raise HTTPException(503, str(error)) from None
+
     @app.post("/api/conversations/{conversation_id}/turns")
     def create_turn(conversation_id: str, body: NewTurn):
         try:
@@ -100,19 +153,29 @@ def create_app(*, client, graph, sessions_dir):
         events = queue.Queue()
         ended = []
 
+        def evidence(event):
+            try:
+                return graph_explore.evidence_graph(graph, event.get("queries"))
+            except GraphQueryError as error:
+                return {"hubs": [], "nodes": [], "edges": [], "truncated": [], "error": str(error)}
+
         def on_record(event):
             ended.append(event)
             try:
                 conversations.append(conversation_id, conversation["mode"], conversation["effort"], event)
             except ConversationError as error:
                 events.put(("error", {"message": str(error)}))
+            if event.get("event") == "turn":
+                events.put(("graph", evidence(event)))
             events.put(("turn", turn_view(event, mode=conversation["mode"])))
 
         live = LiveTurn(events.put)
         try:
             qa = QA(client, graph, mode=conversation["mode"], reasoning_effort=conversation["effort"],
                     multi_turn=conversation["mode"] == "agent", history=history,
-                    on_query=live.query, on_reasoning=live.reasoning, on_record=on_record)
+                    on_query=live.query, on_reasoning=live.reasoning, on_record=on_record,
+                    search=search, on_search=live.search, on_status=live.status,
+                    on_text=live.text, on_text_end=live.text_end, live_text=True)
         except Exception:
             conversations.end(conversation_id)
             raise
@@ -122,7 +185,7 @@ def create_app(*, client, graph, sessions_dir):
                 qa.ask(body.question)
             except QAError as error:
                 if not ended:
-                    events.put(("error", {"message": str(error)}))
+                    events.put(("error", {"message": str(error), "kind": getattr(error, "kind", "response")}))
             except Exception:
                 traceback.print_exc()
                 if not ended:
@@ -131,8 +194,16 @@ def create_app(*, client, graph, sessions_dir):
                 events.put(("close", None))
                 conversations.end(conversation_id)
 
-        def stream():
+        # The turn runs from here, not from inside the body generator: a client that disappears
+        # before the server starts sending would leave that generator unstarted for good, and
+        # the conversation would stay busy until restart.
+        try:
             threading.Thread(target=work, daemon=True).start()
+        except Exception:
+            conversations.end(conversation_id)
+            raise
+
+        def stream():
             while True:
                 kind, payload = events.get()
                 if kind == "close":
@@ -168,7 +239,9 @@ def main(argv=None):
         return 1
 
     client = OpenAI(api_key=api_key, base_url="https://api.deepseek.com", timeout=60, max_retries=1)
-    app = create_app(client=client, graph=graph, sessions_dir=_SESSIONS)
+    app = create_app(
+        client=client, graph=graph, sessions_dir=_SESSIONS,
+        search=lambda keyword, label=None: graph_explore.search_nodes(graph, keyword, label))
     import uvicorn
 
     try:

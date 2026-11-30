@@ -4,6 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from session_record import RecordError, append_file, load_display, read_header, record_file
+from support import assert_private
 
 
 class SessionRecordTest(unittest.TestCase):
@@ -30,7 +31,7 @@ class SessionRecordTest(unittest.TestCase):
 
         header = read_header(self.path)
         self.assertEqual((header['mode'], header['thinking'], header['effort']), ('workflow', True, 'low'))
-        self.assertEqual(self.path.stat().st_mode & 0o077, 0)
+        assert_private(self, self.path)
         self.assertEqual(len(self.events()), 2)
 
         with append_file(self.path, mode='workflow', reasoning_effort='low') as append:
@@ -58,7 +59,7 @@ class SessionRecordTest(unittest.TestCase):
             append(self.turn('第二问', '第二答'))
 
         self.assertEqual(len(self.events()), 3)
-        self.assertEqual(self.path.stat().st_mode & 0o077, 0)
+        assert_private(self, self.path)
 
     def test_load_display_skips_unreadable_turns_and_a_partial_tail(self):
         with append_file(self.path, mode='workflow', reasoning_effort='none') as append:

@@ -1,92 +1,36 @@
-const $ = (id) => document.getElementById(id);
+/* 医学知识图谱问答 · 界面逻辑
+ *
+ * 三个屏：门户首页、问答工作台（会话｜对话｜图谱面板）、猜疾病。
+ * 页面上出现的每个数字都来自 /api/status，也就是图谱本身；这里没有任何写死的统计。
+ * 所有动态文本都通过 textContent 写入，模型输出和图谱内容一律不会被当作标记解析。
+ */
 
+import { TYPES, createGraphView, swatch } from './graph-view.js';
+import { createInspector } from './inspector.js';
+import { createQuiz } from './quiz.js';
+
+const $ = (id) => document.getElementById(id);
 const THEME_KEY = 'medical-kg-theme';
 const MODE_KEY = 'medical-kg-mode';
 const EFFORT_KEY = 'medical-kg-effort';
-
-const state = {
-  conversations: [],
-  current: null,
-  view: null,
-  busy: false,
-  pending: false,
-  poll: null,
-};
-
-const preferred = { mode: 'agent', effort: 'none' };
+const INSPECTOR_KEY = 'medical-kg-inspector';
 const MODES = ['workflow', 'agent'];
 const EFFORTS = ['none', 'low', 'high', 'max'];
+const WIDE = '(min-width: 1200px)';
 
-/* 猜你想问：10 个图谱实测高覆盖医学热点问题 */
-const HOT_QUESTIONS = [
-  {
-    question: '高血压有哪些常见并发症？平时忌吃什么食物？',
-    topic: '心脑血管',
-    heat: '99.8w 热度',
-    icon: '<svg viewBox="0 0 20 20" fill="none"><path d="M10 16.8s-6-3.9-6-8.4a3.6 3.6 0 0 1 6-2.6 3.6 3.6 0 0 1 6 2.6c0 4.5-6 8.4-6 8.4Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M6.5 10h2l1.1-2.2 1.6 4.2 1.1-2h1.7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>',
-  },
-  {
-    question: '糖尿病的典型症状有哪些？日常宜吃什么调理？',
-    topic: '内分泌代谢',
-    heat: '96.4w 热度',
-    icon: '<svg viewBox="0 0 20 20" fill="none"><path d="M10 3.2c2.8 3.6 5 6.3 5 9a5 5 0 1 1-10 0c0-2.7 2.2-5.4 5-9Z" stroke="currentColor" stroke-width="1.6"/><path d="M8.2 12.8a2.2 2.2 0 0 0 2.2 1.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
-  },
-  {
-    question: '怀疑冠心病一般需要做哪些诊断检查？',
-    topic: '急重症筛查',
-    heat: '92.1w 热度',
-    icon: '<svg viewBox="0 0 20 20" fill="none"><path d="M2.5 10h3.2l1.8-4.5 2.8 9 2.1-6.2 1.4 1.7h3.7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>',
-  },
-  {
-    question: '乳腺癌的常见症状有哪些？应该挂哪个科室？',
-    topic: '肿瘤防治',
-    heat: '88.7w 热度',
-    icon: '<svg viewBox="0 0 20 20" fill="none"><path d="M10 2.8l5.5 2.2v4.6c0 3.9-2.4 6.6-5.5 7.8-3.1-1.2-5.5-3.9-5.5-7.8V5L10 2.8Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M10 7v5M7.5 9.5h5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>',
-  },
-  {
-    question: '痛风患者忌吃什么食物？有哪些推荐食谱？',
-    topic: '风湿膳食',
-    heat: '85.3w 热度',
-    icon: '<svg viewBox="0 0 20 20" fill="none"><path d="M15.5 4.5c-5.5 0-9.5 3.2-10.5 8.5 5.3-1 8.5-5 8.5-10.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><path d="M5 15c3.5-3.5 6.5-5.5 10.5-10.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>',
-  },
-  {
-    question: '肺炎有哪些症状表现？常用的治疗方式和药物有哪些？',
-    topic: '呼吸内科',
-    heat: '81.9w 热度',
-    icon: '<svg viewBox="0 0 20 20" fill="none"><path d="M10 3.5v6.5M10 8c-2.2 0-5 1.8-5 6 0 1.4 1 2.2 2.3 2.2 1.4 0 2.2-.8 2.2-2.2V9.5M10 8c2.2 0 5 1.8 5 6 0 1.4-1 2.2-2.3 2.2-1.4 0-2.2-.8-2.2-2.2V9.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
-  },
-  {
-    question: '脂肪肝是怎么引起的？平时宜吃哪些食物？',
-    topic: '消化肝病',
-    heat: '78.5w 热度',
-    icon: '<svg viewBox="0 0 20 20" fill="none"><ellipse cx="10" cy="10.2" rx="6.5" ry="4.8" stroke="currentColor" stroke-width="1.6"/><path d="M7.5 9.5h5M10 7.5v4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
-  },
-  {
-    question: '长期失眠常用哪些药物？日常该如何预防？',
-    topic: '神经睡眠',
-    heat: '74.2w 热度',
-    icon: '<svg viewBox="0 0 20 20" fill="none"><path d="M11.5 3.5a6 6 0 1 0 5 9.2A4.8 4.8 0 0 1 11.5 3.5Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M14.5 4.5v2M13.5 5.5h2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>',
-  },
-  {
-    question: '颈椎病会引起哪些症状？有哪些常见治疗方法？',
-    topic: '骨科康复',
-    heat: '70.6w 热度',
-    icon: '<svg viewBox="0 0 20 20" fill="none"><rect x="6.5" y="3.5" width="7" height="3.2" rx="1.5" stroke="currentColor" stroke-width="1.5"/><rect x="6" y="8.4" width="8" height="3.2" rx="1.5" stroke="currentColor" stroke-width="1.5"/><rect x="6.5" y="13.3" width="7" height="3.2" rx="1.5" stroke="currentColor" stroke-width="1.5"/></svg>',
-  },
-  {
-    question: '胃溃疡的常见病因是什么？平时饮食忌吃什么？',
-    topic: '消化养护',
-    heat: '67.4w 热度',
-    icon: '<svg viewBox="0 0 20 20" fill="none"><path d="M6.2 7.5a3.8 3.8 0 0 1 7.6 0l-1.2 6.2a2.6 2.6 0 0 1-5.2 0L6.2 7.5Z" stroke="currentColor" stroke-width="1.6"/><path d="M7.5 10.5h5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>',
-  },
-];
+const state = { conversations: [], current: null, view: null, node: null, busy: false, pending: false, poll: 0 };
+const preferred = { mode: 'agent', effort: 'none' };
+const graphs = new Map(); // "conversation:turn" -> evidence graph already fetched
 
-const EXAMPLES = [
-  '乳腺癌的症状有哪些？',
-  '高血压常见的并发症有哪些？',
-  '痛风患者忌吃什么食物？',
-  '过敏性鼻炎常用哪些药？',
+const PROMPTS = [
+  { text: '腰疼可能是哪些疾病的症状？', why: '口语说法，看它怎样换成图谱里的名称' },
+  { text: '高血压和糖尿病共同的并发症有哪些？', why: '一个问题里有两个疾病' },
+  { text: '乳腺癌应该做哪些检查？忌吃什么？', why: '一个问题的两个侧面' },
+  { text: '感冒和过敏性鼻炎在症状上有什么区别？', why: '比较类问题' },
 ];
+const EXAMPLES = ['乳腺癌的症状有哪些？', '腰疼可能是哪些疾病的症状？', '痛风患者忌吃什么食物？', '高血压常见的并发症有哪些？'];
+const FEATURED = ['肺炎', '糖尿病', '高血压', '感冒'];
+const KNOWN_LABELS = Object.keys(TYPES);
 
 /* ---------- helpers ---------- */
 
@@ -97,56 +41,58 @@ function el(tag, className, text) {
   return node;
 }
 
-const div = (className, text) => el('div', className, text);
-const span = (className, text) => el('span', className, text);
-const pre = (text) => el('pre', null, text);
-
-function field(label, node) {
-  const box = div('field');
-  box.append(span('label', label), node);
-  return box;
-}
+const format = (value) => (value == null ? '—' : Number(value).toLocaleString('en-US'));
 
 function oneLine(text, limit = 90) {
   const flat = String(text || '').replace(/\s+/g, ' ').trim();
   return flat.length > limit ? `${flat.slice(0, limit)}…` : flat;
 }
 
-function firstLine(text) {
-  return oneLine(String(text || '').split('\n')[0]);
-}
-
-function compact(value) {
-  if (value >= 1000) return `${(value / 1000).toFixed(1).replace(/\.0$/, '')}k`;
-  return String(value);
-}
+const compact = (value) => (value >= 1000 ? `${(value / 1000).toFixed(1).replace(/\.0$/, '')}k` : String(value));
 
 function usageText(usage) {
   if (!usage) return '';
   const parts = [];
-  if (usage.elapsed_ms != null) parts.push(`耗时 ${(usage.elapsed_ms / 1000).toFixed(1)}s`);
+  if (usage.elapsed_ms != null) parts.push(`耗时 ${(usage.elapsed_ms / 1000).toFixed(1)} 秒`);
   if (usage.prompt_tokens != null || usage.completion_tokens != null) {
-    parts.push(`入 ${compact(usage.prompt_tokens || 0)} / 出 ${compact(usage.completion_tokens || 0)} tokens`);
+    parts.push(`输入 ${compact(usage.prompt_tokens || 0)} / 输出 ${compact(usage.completion_tokens || 0)} tokens`);
   }
   if (usage.prompt_cache_hit_tokens) parts.push(`缓存命中 ${compact(usage.prompt_cache_hit_tokens)}`);
   return parts.join(' · ');
 }
 
-function metaText(view) {
+const metaText = (view) => {
   if (!view) return '';
-  const modeLabel = view.mode === 'agent' ? 'AGENT 智能体' : 'WORKFLOW 流水线';
-  return `${modeLabel} · ${view.effort === 'none' ? '极速直答' : `推理 ${view.effort.toUpperCase()}`}`;
+  const mode = view.mode === 'agent' ? '智能体 · 支持追问' : '流水线 · 逐问独立';
+  const effort = !view.effort || view.effort === 'none' ? '未开推理' : `推理深度 ${view.effort}`;
+  return `${mode} · ${effort}`;
+};
+
+function read(key) {
+  try {
+    return localStorage.getItem(key);
+  } catch (error) {
+    return null;
+  }
+}
+
+function write(key, value) {
+  try {
+    localStorage.setItem(key, value);
+  } catch (error) {
+    /* storage may be unavailable; the preference then simply does not persist */
+  }
 }
 
 async function api(path, options = {}) {
-  const response = await fetch(path, {
-    headers: { 'Content-Type': 'application/json' },
-    ...options,
-  });
+  const response = await fetch(path, { headers: { 'Content-Type': 'application/json' }, ...options });
   if (!response.ok) throw new Error(await errorMessage(response));
   if (response.status === 204) return null;
   return response.json();
 }
+
+// An id typed into the address bar can hold anything; it is one path segment, nothing more.
+const conversationUrl = (id, rest = '') => `/api/conversations/${encodeURIComponent(id)}${rest}`;
 
 async function errorMessage(response) {
   try {
@@ -154,14 +100,14 @@ async function errorMessage(response) {
     if (typeof body.detail === 'string') return body.detail;
     if (Array.isArray(body.detail)) return body.detail.map((item) => item.msg).join('；');
   } catch (error) {
-    /* fall through */
+    /* fall through to the status code */
   }
   return `请求失败（${response.status}）`;
 }
 
 function scrollToBottom(force) {
   const thread = $('thread');
-  const near = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 140;
+  const near = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 160;
   if (force || near) thread.scrollTop = thread.scrollHeight;
 }
 
@@ -171,210 +117,201 @@ function autoGrow() {
   input.style.height = `${Math.min(input.scrollHeight, 160)}px`;
 }
 
-/* ---------- 屏幕切换与「猜你想问」榜单渲染 ---------- */
+function showError(message) {
+  const wrap = el('div', 'turn');
+  wrap.append(el('div', 'failed', message));
+  $('thread-inner').append(wrap);
+  scrollToBottom(true);
+}
 
-function switchScreen(screen) {
-  document.body.dataset.screen = screen;
-  closeSidebar();
-  if (screen === 'portal') {
-    updatePortalResume();
-    syncPortalModeButtons();
+/* ---------- 主题与屏幕 ---------- */
+
+function currentTheme() {
+  return document.documentElement.dataset.theme
+    || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+}
+
+function toggleTheme() {
+  const next = currentTheme() === 'dark' ? 'light' : 'dark';
+  document.documentElement.dataset.theme = next;
+  write(THEME_KEY, next);
+}
+
+const isWide = () => matchMedia(WIDE).matches;
+const inspectorOn = () => $('app').classList.contains('show-inspector');
+
+const backdrops = new Map();
+function addBackdrop(name, close) {
+  if (backdrops.has(name)) return;
+  const node = el('button', 'backdrop');
+  node.type = 'button';
+  node.setAttribute('aria-label', '关闭');
+  node.addEventListener('click', close);
+  document.body.append(node);
+  backdrops.set(name, node);
+}
+
+function removeBackdrop(name) {
+  backdrops.get(name)?.remove();
+  backdrops.delete(name);
+}
+
+function syncInspectorBackdrop() {
+  if (!inspectorOn() || isWide() || $('app').hidden) removeBackdrop('inspector');
+  else addBackdrop('inspector', () => setInspector(false));
+}
+
+function setInspector(on, { remember = true } = {}) {
+  $('app').classList.toggle('show-inspector', on);
+  $('toggle-inspector').setAttribute('aria-pressed', String(on));
+  if (remember) write(INSPECTOR_KEY, on ? '1' : '0');
+  syncInspectorBackdrop();
+}
+
+let screen = 'portal';
+
+function show(next, { focus = true } = {}) {
+  screen = next;
+  $('portal').hidden = next !== 'portal';
+  $('app').hidden = next !== 'app';
+  $('quiz-screen').hidden = next !== 'quiz';
+  document.body.dataset.screen = next;
+  document.body.classList.remove('sidebar-open');
+  removeBackdrop('sidebar');
+  syncInspectorBackdrop();
+  syncUrl();
+  if (next === 'app' && focus) $('input').focus();
+  if (next === 'quiz') quiz.start();
+  if (next === 'portal') refreshStatus();
+}
+
+function syncUrl() {
+  const params = new URLSearchParams();
+  if (screen === 'quiz') params.set('screen', 'quiz');
+  else if (screen === 'app') {
+    if (state.node) {
+      params.set('node', state.node.name);
+      params.set('label', state.node.label);
+    } else if (state.current) {
+      params.set('c', state.current);
+    }
+  }
+  const query = params.toString();
+  history.replaceState(null, '', query ? `?${query}` : location.pathname);
+}
+
+/* ---------- 门户首页：全部读取图谱的真实数据 ---------- */
+
+const portalGraph = createGraphView($('portal-graph'));
+portalGraph.ambient(true);
+let statusRequest = 0;
+
+async function refreshStatus() {
+  const sequence = ++statusRequest;
+  const pill = $('portal-status');
+  const text = $('portal-status-text');
+  try {
+    const status = await api('/api/status');
+    if (sequence !== statusRequest) return;
+    pill.hidden = false;
+    pill.classList.remove('is-off');
+    text.textContent = `图谱在线 · 只读 · ${format(status.graph.nodes)} 个节点`;
+    const values = [status.graph.nodes, status.graph.relationships, status.graph.labels?.Disease];
+    [...$('portal-stats').querySelectorAll('.stat dd')].forEach((tile, index) => { tile.textContent = format(values[index]); });
+    $('side-status').textContent = `${format(status.graph.nodes)} 个节点 · ${format(status.graph.relationships)} 条关系`;
+    renderRank(status.top_diseases || []);
+
+    const featured = FEATURED.find((name) => status.top_diseases.some((item) => item.name === name))
+      ?? status.top_diseases[0]?.name;
+    if (!featured) return;
+    const node = await api(`/api/node?label=Disease&name=${encodeURIComponent(featured)}&per=5`);
+    if (sequence !== statusRequest || screen !== 'portal') return;
+    portalGraph.render(node.graph, { labels: 'all' });
+    $('portal-graph-caption').textContent = `实时读取：「${featured}」在图谱中的邻居`;
+  } catch (error) {
+    if (sequence !== statusRequest) return;
+    pill.hidden = false;
+    pill.classList.add('is-off');
+    text.textContent = `图谱不可用：${error.message}`;
+    $('portal-graph-caption').textContent = '图谱暂时不可用，请确认 Neo4j 已经启动。';
   }
 }
 
-function syncPortalModeButtons() {
-  const wrap = $('portal-mode-switch');
-  if (!wrap) return;
-  for (const btn of wrap.querySelectorAll('button[data-mode]')) {
-    btn.classList.toggle('active', btn.dataset.mode === preferred.mode);
-  }
-}
-
-function updatePortalResume() {
-  const btn = $('resume-qa');
-  const text = $('resume-qa-text');
-  if (!btn || !text) return;
-  const count = state.conversations.length;
-  if (count > 0) {
-    btn.hidden = false;
-    text.textContent = `继续历史互动会话（已有 ${count} 条记录）`;
-  } else {
-    btn.hidden = true;
-  }
-}
-
-function renderHotList() {
-  const list = $('hot-list');
-  if (!list) return;
+function renderRank(items) {
+  const list = $('rank-list');
   list.replaceChildren();
-  HOT_QUESTIONS.forEach((item, index) => {
-    const rankNum = index + 1;
-    const li = el('li', `hot-item${rankNum <= 3 ? ` top-${rankNum}` : ''}`);
-    const btn = el('button', 'hot-item-btn');
-    btn.type = 'button';
-
-    const rank = span('hot-rank', String(rankNum).padStart(2, '0'));
-    const catIcon = span('hot-cat-icon');
-    catIcon.innerHTML = item.icon;
-
-    const content = div('hot-content');
-    const q = div('hot-question', item.question);
-    const meta = div('hot-meta');
-    meta.append(span('hot-topic', item.topic), span('hot-heat', item.heat));
-    content.append(q, meta);
-
-    const arrow = span('hot-arrow');
-    arrow.innerHTML = '<svg viewBox="0 0 16 16" fill="none"><path d="M5.5 3.5L10 8l-4.5 4.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-
-    btn.append(rank, catIcon, content, arrow);
-    btn.addEventListener('click', () => launchQuestionFromPortal(item.question));
-    li.append(btn);
-    list.append(li);
+  const top = items[0]?.facts || 1;
+  items.forEach((item, index) => {
+    const button = el('button');
+    button.type = 'button';
+    button.title = `打开「${item.name}」的知识卡片`;
+    const track = el('div', 'track');
+    const bar = el('i');
+    bar.style.width = `${Math.round((item.facts / top) * 100)}%`;
+    track.append(bar);
+    button.append(
+      el('span', 'no', String(index + 1).padStart(2, '0')),
+      el('span', 'name', item.name), track,
+      el('span', 'facts', `${format(item.facts)} 条关系`),
+    );
+    button.addEventListener('click', () => openNode('Disease', item.name));
+    const row = el('li');
+    row.append(button);
+    list.append(row);
   });
 }
 
-async function launchQuestionFromPortal(question) {
-  switchScreen('qa');
-  if (state.busy || state.pending) return;
-  resetToEmpty();
-  const input = $('input');
-  input.value = question;
-  autoGrow();
-  await send();
-}
-
-function selectField(label, options, value, onChange) {
-  const wrap = el('label');
-  wrap.append(el('span', null, label));
-  const select = document.createElement('select');
-  for (const option of options) {
-    const item = el('option', null, option);
-    item.value = option;
-    select.append(item);
-  }
-  select.value = value;
-  select.addEventListener('change', () => onChange(select.value));
-  wrap.append(select);
-  return wrap;
-}
-
-function emptyBox() {
-  const box = div('empty');
-  box.append(el('span', 'empty-mark'));
-  box.append(el('h2', null, '向医学知识图谱发起提问'));
-  box.append(el('p', 'empty-sub', '实时编写参数化 Cypher 检索 4.4 万医学实体，支持追问症状、检查、用药与膳食宜忌'));
-  const setup = div('setup');
-  setup.append(selectField('引擎模式', MODES, preferred.mode, (value) => {
-    preferred.mode = value;
-    localStorage.setItem(MODE_KEY, value);
-    syncPortalModeButtons();
-  }));
-  setup.append(selectField('推理深度', EFFORTS, preferred.effort, (value) => {
-    preferred.effort = value;
-    localStorage.setItem(EFFORT_KEY, value);
-  }));
-  box.append(setup);
-  const examples = div('examples');
-  for (const question of EXAMPLES) {
-    const button = el('button', null, `✦ ${question}`);
+function renderPrompts() {
+  const list = $('prompts');
+  list.replaceChildren();
+  for (const item of PROMPTS) {
+    const button = el('button');
     button.type = 'button';
-    button.dataset.question = question;
-    examples.append(button);
+    const text = el('span', 'prompt-text');
+    text.append(el('strong', null, item.text), el('span', 'prompt-why', item.why));
+    button.append(text);
+    button.insertAdjacentHTML('beforeend', '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 10h12M11 5l5 5-5 5" stroke="currentColor" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>');
+    button.addEventListener('click', () => fillQuestion(item.text));
+    const row = el('li');
+    row.append(button);
+    list.append(row);
   }
-  box.append(examples);
-  return box;
 }
 
-function removeEmpty() {
-  document.querySelector('#thread-inner .empty')?.remove();
+async function openNode(label, name) {
+  if (!state.current) resetToEmpty(); // a blank conversation column when a card is opened directly
+  state.node = { label, name };
+  show('app', { focus: false });
+  setInspector(true);
+  syncUrl();
+  await inspector.showCard(label, name);
 }
 
-/* ---------- rendering ---------- */
-
-function renderStep(step) {
-  const details = el('details', 'step');
-  const summary = el('summary');
-  const body = div('step-body');
-
-  if (step.kind === 'reasoning') {
-    summary.append(
-      span('tag', `思考推演 ${step.index + 1}`),
-      span('count', `${step.text.length} 字`),
-      span('snippet', oneLine(step.text)),
-    );
-    body.append(pre(step.text));
-  } else {
-    const result = step.result || {};
-    const failed = typeof result.error === 'string';
-    const rows = Array.isArray(result.rows) ? result.rows : [];
-    summary.append(
-      span('tag', `图谱查询 ${step.index + 1}`),
-      span(failed ? 'count fail' : 'count',
-        failed ? '查询失败' : `命中 ${rows.length} 行${result.truncated ? ' · 已截断' : ''}`),
-      span('snippet', firstLine(step.cypher)),
-    );
-    body.append(field('Cypher 查询语句', pre(step.cypher)));
-    body.append(field('绑定参数', pre(JSON.stringify(step.parameters || {}, null, 2))));
-    if (failed) body.append(div('failed', result.error));
-    else body.append(field('Neo4j 图谱证据', pre(JSON.stringify(rows, null, 2))));
-  }
-
-  details.append(summary, body);
-  return details;
+function fillQuestion(question) {
+  show('app');
+  $('input').value = question;
+  autoGrow();
+  $('input').focus();
 }
 
-function renderSteps(steps) {
-  const box = div('steps');
-  for (const step of steps) box.append(renderStep(step));
-  return box;
-}
-
-function assistantHeader() {
-  const head = div('assistant-head');
-  head.append(span('assistant-avatar', '+'), span(null, 'MedKG 图谱智能助手'));
-  return head;
-}
-
-function renderTurn(turn) {
-  const wrap = div('turn');
-  wrap.append(div('question', turn.question));
-
-  const card = div('assistant-card');
-  card.append(assistantHeader());
-  if (turn.steps && turn.steps.length) card.append(renderSteps(turn.steps));
-  if (turn.error) card.append(div('failed', `本轮失败：${turn.error}`));
-  else if (!turn.answer && turn.status === 'failed') card.append(div('failed', '本轮失败。'));
-  else if (!turn.answer && turn.status === 'incomplete') {
-    card.append(div('incomplete', '本轮未完成：已达到图谱查询上限。'));
-  }
-  if (turn.answer) card.append(div('answer', turn.answer));
-  const usage = usageText(turn.usage);
-  if (usage) card.append(div('usage', usage));
-
-  wrap.append(card);
-  return wrap;
-}
-
-function renderPending(pending) {
-  const wrap = div('turn');
-  wrap.append(div('question', pending.question));
-  const card = div('assistant-card');
-  card.append(assistantHeader(), div('pending-line', '正在检索医学知识图谱并生成解答'));
-  wrap.append(card);
-  return wrap;
-}
+/* ---------- 会话列表与视图 ---------- */
 
 function renderList() {
   const history = $('history');
   history.replaceChildren();
+  if (!state.conversations.length) {
+    history.append(el('div', 'history-empty', '还没有对话。提一个问题，它会出现在这里。'));
+  }
   for (const conversation of state.conversations) {
-    const item = div(`history-item${conversation.id === state.current ? ' active' : ''}`);
+    const item = el('div', `history-item${conversation.id === state.current ? ' active' : ''}`);
     const open = el('button', 'open', conversation.title);
     open.type = 'button';
     open.title = conversation.title;
-    open.addEventListener('click', () => {
-      closeSidebar();
-      openConversation(conversation.id);
+    if (conversation.turn_count) open.append(el('small', null, `${conversation.turn_count} 轮`));
+    open.addEventListener('click', async () => {
+      document.body.classList.remove('sidebar-open');
+      removeBackdrop('sidebar');
+      await openConversation(conversation.id);
     });
     const remove = el('button', 'remove', '×');
     remove.type = 'button';
@@ -386,7 +323,25 @@ function renderList() {
     item.append(open, remove);
     history.append(item);
   }
-  updatePortalResume();
+}
+
+function emptyBox() {
+  const box = el('div', 'empty');
+  box.append(el('h2', null, '向医学知识图谱提问'));
+  box.append(el('p', null, '回答只依据本地图谱。右侧面板会画出每个答案用到的节点，可以点开继续看、继续问。'));
+  const examples = el('div', 'examples');
+  for (const question of EXAMPLES) {
+    const button = el('button', null, question);
+    button.type = 'button';
+    button.addEventListener('click', () => fillQuestion(question));
+    examples.append(button);
+  }
+  box.append(examples);
+  return box;
+}
+
+function removeEmpty() {
+  $('thread-inner').querySelector('.empty')?.remove();
 }
 
 function renderConversation() {
@@ -396,14 +351,14 @@ function renderConversation() {
     return;
   }
   const thread = $('thread');
-  const near = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 140;
+  const near = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 160;
   $('title').textContent = view.title;
   $('meta').textContent = metaText(view);
   state.pending = Boolean(view.pending);
   const inner = $('thread-inner');
   inner.replaceChildren();
   if (!view.turns.length) inner.append(emptyBox());
-  for (const turn of view.turns) inner.append(renderTurn(turn));
+  view.turns.forEach((turn, index) => inner.append(renderTurn(turn, index, state.current)));
   if (state.pending) inner.append(renderPending(view.pending));
   updateComposer();
   if (near) scrollToBottom(true);
@@ -414,21 +369,20 @@ function renderConversation() {
 function resetToEmpty() {
   state.current = null;
   state.view = null;
+  state.node = null;
   state.pending = false;
   clearTimeout(state.poll);
-  $('title').textContent = '新建医学问答';
-  $('meta').textContent = `${preferred.mode.toUpperCase()} 准备就绪`;
+  $('title').textContent = '新对话';
+  $('meta').textContent = `${preferred.mode === 'agent' ? '智能体' : '流水线'} · 准备就绪`;
   $('thread-inner').replaceChildren(emptyBox());
   updateComposer();
   renderList();
+  syncUrl();
 }
-
-/* ---------- data ---------- */
 
 async function refreshList() {
   try {
-    const data = await api('/api/conversations');
-    state.conversations = data.conversations;
+    state.conversations = (await api('/api/conversations')).conversations;
   } catch (error) {
     return;
   }
@@ -443,23 +397,29 @@ async function refreshList() {
 
 async function openConversation(id) {
   try {
-    const data = await api(`/api/conversations/${id}`);
+    const data = await api(conversationUrl(id));
     state.current = id;
+    state.node = null;
     state.view = data.conversation;
+    show('app');
     renderConversation();
     renderList();
+    return true;
   } catch (error) {
+    show('app');
     showError(error.message);
+    return false;
   }
 }
 
 async function createConversation() {
   const data = await api('/api/conversations', {
-    method: 'POST',
-    body: JSON.stringify({ mode: preferred.mode, effort: preferred.effort }),
+    method: 'POST', body: JSON.stringify({ mode: preferred.mode, effort: preferred.effort }),
   });
   state.current = data.conversation.id;
+  state.node = null;
   state.view = { ...data.conversation, turns: [], resumable: true, resume_error: null };
+  syncUrl();
   $('title').textContent = state.view.title;
   $('meta').textContent = metaText(state.view);
   $('thread-inner').replaceChildren();
@@ -470,7 +430,7 @@ async function createConversation() {
 async function removeConversation(id, title) {
   if (!confirm(`删除「${title}」？此操作不可恢复。`)) return;
   try {
-    await api(`/api/conversations/${id}`, { method: 'DELETE' });
+    await api(conversationUrl(id), { method: 'DELETE' });
   } catch (error) {
     showError(error.message);
     return;
@@ -490,7 +450,7 @@ function schedulePoll() {
     const id = state.current;
     if (!id) return;
     try {
-      const data = await api(`/api/conversations/${id}`);
+      const data = await api(conversationUrl(id));
       if (state.current !== id) return;
       state.view = data.conversation;
       renderConversation();
@@ -502,49 +462,198 @@ function schedulePoll() {
   }, 1200);
 }
 
-/* ---------- streaming ---------- */
+function renderPending(pending) {
+  const wrap = el('div', 'turn');
+  wrap.append(el('div', 'question', pending.question));
+  const card = el('div', 'answer-card');
+  const status = el('div', 'status-line');
+  status.append(el('span', 'spinner'), document.createTextNode('上一轮还在生成，请稍候'));
+  card.append(status);
+  wrap.append(card);
+  return wrap;
+}
+
+/* ---------- 渲染一轮问答 ---------- */
+
+function field(label, text) {
+  const box = el('div');
+  box.append(el('div', 'step-label', label), el('pre', null, text));
+  return box;
+}
+
+function staticChip(node) {
+  const chip = el('span', 'chip');
+  chip.append(swatch(node.label), document.createTextNode(node.name));
+  return chip;
+}
+
+function renderStep(step) {
+  if (step.kind === 'reasoning') {
+    const details = el('details', 'step');
+    details.append(el('summary', null, `思考 · ${step.text.length} 字`), el('pre', null, step.text));
+    return details;
+  }
+  const box = el('div', 'step');
+  const head = el('div', 'step-head');
+  if (step.kind === 'search') {
+    head.append(el('strong', null, '查找相近的实体'), el('span', null, step.keyword || ''));
+    box.append(head);
+    const chips = el('div', 'chips');
+    for (const node of step.candidates || []) chips.append(staticChip(node));
+    box.append(chips.childNodes.length ? chips : el('span', 'step-label', '图谱里没有相近的名称'));
+    return box;
+  }
+  if (step.kind === 'repair') {
+    head.append(el('strong', null, '查空之后的一次补救'));
+    box.append(head);
+    for (const attempt of step.attempts || []) {
+      box.append(field(attempt.outcome || '', attempt.cypher || ''));
+    }
+    const chips = el('div', 'chips');
+    for (const [keyword, candidates] of Object.entries(step.candidates || {})) {
+      for (const node of candidates) chips.append(staticChip(node));
+      if (!candidates.length) chips.append(el('span', 'step-label', `“${keyword}”没有相近的名称`));
+    }
+    box.append(el('div', 'step-label', '提供给模型参考的图谱名称'), chips);
+    return box;
+  }
+  const result = step.result || {};
+  const failed = typeof result.error === 'string';
+  const rows = Array.isArray(result.rows) ? result.rows : [];
+  head.append(el('strong', null, failed ? '图谱查询失败' : `图谱查询 · 命中 ${rows.length} 行${result.truncated ? ' · 已截断' : ''}`));
+  if (failed) head.append(el('span', 'fail', result.error));
+  box.append(head, field('Cypher', step.cypher || ''), field('参数', JSON.stringify(step.parameters || {})));
+  if (!failed) box.append(field('图谱返回', JSON.stringify(rows, null, 1)));
+  return box;
+}
+
+function renderSteps(steps) {
+  const details = el('details', 'steps');
+  const queries = steps.filter((step) => step.kind === 'query').length;
+  const searches = steps.filter((step) => step.kind === 'search').length;
+  details.append(el('summary', null, `过程 · ${queries} 次图谱查询${searches ? ` · ${searches} 次实体搜索` : ''}`));
+  const list = el('div', 'step-list');
+  for (const step of steps) list.append(renderStep(step));
+  details.append(list);
+  return details;
+}
+
+function evidenceOptions(question, graph) {
+  const hubs = (graph?.hubs || []).map((hub) => hub.name).join('、');
+  if (!hubs) return { title: '依据图谱', subtitle: '' };
+  const hits = (graph.nodes || []).filter((node) => node.hit).length;
+  return { title: `依据：${hubs}`, subtitle: `${hits} 个证据节点 · 来自“${oneLine(question, 26)}”` };
+}
+
+async function showTurnGraph(id, index, question) {
+  setInspector(true);
+  const key = `${id}:${index}`;
+  try {
+    if (!graphs.has(key)) graphs.set(key, (await api(conversationUrl(id, `/turns/${index}/graph`))).graph);
+  } catch (error) {
+    showError(error.message);
+    return;
+  }
+  inspector.showEvidence(graphs.get(key), evidenceOptions(question, graphs.get(key)));
+}
+
+function renderTurn(turn, index, id, partial = '') {
+  const wrap = el('div', 'turn');
+  wrap.append(el('div', 'question', turn.question));
+  const card = el('div', 'answer-card');
+  card.append(el('div', 'answer-head', '图谱助手'));
+  const steps = Array.isArray(turn.steps) ? turn.steps : [];
+  if (steps.length) card.append(renderSteps(steps));
+  if (!turn.answer && partial) card.append(el('div', 'answer-text is-partial', partial));
+  if (turn.error) card.append(el('div', 'failed', `本轮失败：${turn.error}`));
+  else if (!turn.answer && turn.status === 'failed') card.append(el('div', 'failed', '本轮失败。'));
+  else if (!turn.answer && turn.status === 'incomplete') card.append(el('div', 'failed', '本轮未完成：已达到图谱查询上限。'));
+  if (turn.answer) card.append(el('div', 'answer-text', turn.answer));
+  const foot = el('div', 'turn-foot');
+  const usage = usageText(turn.usage);
+  if (usage) foot.append(el('span', null, usage));
+  const button = el('button', 'btn small', '依据图谱');
+  button.type = 'button';
+  button.addEventListener('click', () => showTurnGraph(id, index, turn.question));
+  foot.append(button);
+  card.append(foot);
+  wrap.append(card);
+  return wrap;
+}
+
+/* ---------- 流式的一轮 ---------- */
 
 function startLive(question) {
-  const wrap = div('turn');
-  const card = div('assistant-card');
-  const steps = div('steps');
-  const status = div('pending-line', '正在连接图谱引擎规划查询');
-  card.append(assistantHeader(), steps, status);
-  wrap.append(div('question', question), card);
+  const wrap = el('div', 'turn');
+  wrap.append(el('div', 'question', question));
+  const card = el('div', 'answer-card is-streaming');
+  card.append(el('div', 'answer-head', '图谱助手'));
+  const details = el('details', 'steps');
+  const summary = el('summary', null, '过程');
+  const list = el('div', 'step-list');
+  details.append(summary, list);
+  const status = el('div', 'status-line');
+  const statusText = document.createTextNode('正在连接图谱引擎');
+  status.append(el('span', 'spinner'), statusText);
+  card.append(details, status);
+  wrap.append(card);
   $('thread-inner').append(wrap);
   scrollToBottom(true);
+  const counts = { query: 0, search: 0 };
+  const notes = []; // text that turned out to be commentary, dimmed until the turn is rendered
+  let answer = null; // the answer being written
   return {
-    wrap,
-    steps,
-    status,
+    wrap, card, graph: null,
+    addStep(step) {
+      list.append(renderStep(step));
+      if (step.kind === 'query') counts.query += 1;
+      if (step.kind === 'search') counts.search += 1;
+      summary.textContent = `过程 · ${counts.query} 次图谱查询${counts.search ? ` · ${counts.search} 次实体搜索` : ''}`;
+      scrollToBottom(true);
+    },
+    setStatus(text) {
+      statusText.textContent = text;
+      scrollToBottom();
+    },
+    appendText(delta) {
+      status.hidden = true;
+      if (!answer) card.append((answer = el('div', 'answer-text')));
+      answer.textContent += delta;
+      scrollToBottom();
+    },
+    // Commentary is closed where it stands; the answer that follows is written in a fresh element.
+    endText(final) {
+      if (answer && !final) {
+        answer.classList.add('is-note');
+        notes.push(answer);
+        answer = null;
+      }
+    },
+    // An answer cut short keeps the text that arrived; only commentary is dropped with its failure.
+    partial() {
+      return answer ? answer.textContent : '';
+    },
     fail(message) {
-      if (this.status.isConnected) this.status.replaceWith(div('failed', message));
+      status.remove();
+      notes.forEach((note) => note.remove());
+      if (answer) answer.classList.add('is-partial');
+      card.classList.remove('is-streaming');
+      card.append(el('div', 'failed', message));
+      scrollToBottom(true);
     },
   };
 }
 
-function appendLiveStep(live, step) {
-  live.steps.append(renderStep(step));
-  live.status.textContent = step.kind === 'query' ? '正在执行只读 Neo4j 图谱查询并汇总答案' : '正在进行医学图谱推演';
-  scrollToBottom(true);
-}
-
 function finishLive(live, turn, id) {
-  const rendered = renderTurn(turn);
-  if (live.wrap.isConnected) live.wrap.replaceWith(rendered);
+  const index = state.view ? state.view.turns.length : 0;
+  live.wrap.replaceWith(renderTurn(turn, index, id, live.partial()));
   if (state.current === id && state.view && !state.view.turns.includes(turn)) state.view.turns.push(turn);
+  if (live.graph) graphs.set(`${id}:${index}`, live.graph);
   scrollToBottom(true);
 }
 
-function showError(message) {
-  const wrap = div('turn');
-  wrap.append(div('failed', message));
-  $('thread-inner').append(wrap);
-  scrollToBottom(true);
-}
-
-async function streamTurn(id, question, handlers) {
-  const response = await fetch(`/api/conversations/${id}/turns`, {
+async function streamTurn(id, question, live) {
+  const response = await fetch(conversationUrl(id, '/turns'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ question }),
@@ -553,15 +662,27 @@ async function streamTurn(id, question, handlers) {
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
+  const handlers = {
+    status: (data) => live.setStatus(data.text),
+    step: (data) => live.addStep(data),
+    text: (data) => live.appendText(data.delta),
+    text_end: (data) => live.endText(data.final),
+    graph: (data) => {
+      live.graph = data;
+      if (inspectorOn()) inspector.showEvidence(data, evidenceOptions(question, data));
+    },
+    turn: (data) => finishLive(live, data, id),
+    error: (data) => live.fail(data.message),
+  };
   while (true) {
     const { value, done } = await reader.read();
     if (done) break;
     buffer += decoder.decode(value, { stream: true });
-    let cut;
-    while ((cut = buffer.indexOf('\n\n')) >= 0) {
-      const block = buffer.slice(0, cut);
+    let cut = buffer.indexOf('\n\n');
+    while (cut >= 0) {
+      const event = parseBlock(buffer.slice(0, cut));
       buffer = buffer.slice(cut + 2);
-      const event = parseBlock(block);
+      cut = buffer.indexOf('\n\n');
       if (event && handlers[event.type]) handlers[event.type](event.data);
     }
   }
@@ -598,11 +719,7 @@ async function send() {
     input.value = '';
     autoGrow();
     live = startLive(question);
-    await streamTurn(id, question, {
-      step: (step) => appendLiveStep(live, step),
-      turn: (turn) => finishLive(live, turn, id),
-      error: (payload) => live.fail(payload.message),
-    });
+    await streamTurn(id, question, live);
   } catch (error) {
     if (live && live.wrap.isConnected) live.fail(error.message);
     else showError(error.message);
@@ -613,65 +730,70 @@ async function send() {
   }
 }
 
-/* ---------- ui wiring ---------- */
-
 function updateComposer() {
   const locked = state.busy || state.pending;
   $('input').disabled = locked;
   $('send').disabled = locked;
 }
 
-function closeSidebar() {
-  document.body.classList.remove('sidebar-open');
-}
+/* ---------- 绑定 ---------- */
 
-function toggleTheme() {
-  const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
-  document.documentElement.dataset.theme = next;
-  localStorage.setItem(THEME_KEY, next);
-}
+const inspector = createInspector($('inspector'), {
+  api,
+  onAsk: (question) => fillQuestion(question),
+});
+
+const quiz = createQuiz($('quiz-body'), {
+  api,
+  onOpenCard: (label, name) => openNode(label, name),
+});
 
 function bind() {
-  $('theme').addEventListener('click', toggleTheme);
-  $('portal-theme').addEventListener('click', toggleTheme);
-
-  $('portal-mode-switch').addEventListener('click', (event) => {
-    const btn = event.target.closest('button[data-mode]');
-    if (!btn) return;
-    preferred.mode = btn.dataset.mode;
-    localStorage.setItem(MODE_KEY, preferred.mode);
-    syncPortalModeButtons();
-  });
-
-  $('enter-qa').addEventListener('click', () => {
-    switchScreen('qa');
-    resetToEmpty();
-    $('input').focus();
-  });
-
-  $('resume-qa').addEventListener('click', async () => {
-    switchScreen('qa');
-    if (state.conversations.length) {
-      await openConversation(state.conversations[0].id);
-    } else {
-      resetToEmpty();
-    }
-  });
-
-  $('back-portal').addEventListener('click', () => switchScreen('portal'));
-  $('header-home').addEventListener('click', () => switchScreen('portal'));
+  for (const button of document.querySelectorAll('.theme-toggle')) button.addEventListener('click', toggleTheme);
+  for (const button of document.querySelectorAll('[data-nav="portal"]')) {
+    button.addEventListener('click', () => show('portal', { focus: false }));
+  }
+  $('enter-qa').addEventListener('click', () => { resetToEmpty(); show('app'); });
+  $('enter-quiz').addEventListener('click', () => show('quiz', { focus: false }));
 
   $('new').addEventListener('click', () => {
     resetToEmpty();
-    closeSidebar();
-    $('input').focus();
+    show('app');
+  });
+  $('menu').addEventListener('click', () => {
+    document.body.classList.toggle('sidebar-open');
+    if (document.body.classList.contains('sidebar-open')) addBackdrop('sidebar', () => {
+      document.body.classList.remove('sidebar-open');
+      removeBackdrop('sidebar');
+    });
+    else removeBackdrop('sidebar');
+  });
+  $('sidebar-close').addEventListener('click', () => {
+    document.body.classList.remove('sidebar-open');
+    removeBackdrop('sidebar');
+  });
+  $('toggle-inspector').addEventListener('click', () => setInspector(!inspectorOn()));
+  $('inspector-close').addEventListener('click', () => setInspector(false));
+  matchMedia(WIDE).addEventListener('change', syncInspectorBackdrop);
+
+  const mode = $('pref-mode');
+  const effort = $('pref-effort');
+  mode.value = preferred.mode;
+  effort.value = preferred.effort;
+  mode.addEventListener('change', () => {
+    preferred.mode = mode.value;
+    write(MODE_KEY, mode.value);
+    if (!state.current) $('meta').textContent = `${mode.value === 'agent' ? '智能体' : '流水线'} · 准备就绪`;
+  });
+  effort.addEventListener('change', () => {
+    preferred.effort = effort.value;
+    write(EFFORT_KEY, effort.value);
   });
 
   $('composer').addEventListener('submit', (event) => {
     event.preventDefault();
     send();
   });
-
   let composing = false;
   const input = $('input');
   input.addEventListener('compositionstart', () => { composing = true; });
@@ -683,44 +805,43 @@ function bind() {
       $('composer').requestSubmit();
     }
   });
-
-  $('menu').addEventListener('click', () => document.body.classList.toggle('sidebar-open'));
-
-  $('thread-inner').addEventListener('click', (event) => {
-    const example = event.target.closest('[data-question]');
-    if (!example) return;
-    input.value = example.dataset.question;
-    autoGrow();
-    input.focus();
-  });
 }
 
 async function init() {
-  document.documentElement.dataset.theme = localStorage.getItem(THEME_KEY) === 'dark' ? 'dark' : 'light';
-  const storedMode = localStorage.getItem(MODE_KEY);
-  preferred.mode = MODES.includes(storedMode) ? storedMode : 'agent';
-  const storedEffort = localStorage.getItem(EFFORT_KEY);
-  preferred.effort = EFFORTS.includes(storedEffort) ? storedEffort : 'none';
-
-  renderHotList();
-  syncPortalModeButtons();
+  const storedTheme = read(THEME_KEY);
+  if (storedTheme === 'dark' || storedTheme === 'light') document.documentElement.dataset.theme = storedTheme;
+  preferred.mode = MODES.includes(read(MODE_KEY)) ? read(MODE_KEY) : 'agent';
+  preferred.effort = EFFORTS.includes(read(EFFORT_KEY)) ? read(EFFORT_KEY) : 'none';
   bind();
-  updateComposer();
+  renderPrompts();
+  setInspector(read(INSPECTOR_KEY) !== '0', { remember: false });
+  $('portal-status').hidden = false;
+  $('portal-status-text').textContent = '正在读取图谱状态…';
   await refreshList();
   try {
     const config = await api('/api/config');
-    if (!EFFORTS.includes(storedEffort) && EFFORTS.includes(config.default_effort)) {
+    if (!EFFORTS.includes(read(EFFORT_KEY)) && EFFORTS.includes(config.default_effort)) {
       preferred.effort = config.default_effort;
+      $('pref-effort').value = preferred.effort;
     }
   } catch (error) {
-    /* keep the select at none */
+    /* keep the default */
   }
 
-  // 预渲染后台工作区状态，同时默认停留在第一屏门户进入界面
-  const first = state.conversations[0];
-  if (first) await openConversation(first.id);
-  else resetToEmpty();
-  switchScreen('portal');
+  const params = new URLSearchParams(location.search);
+  if (params.get('screen') === 'quiz') show('quiz', { focus: false });
+  else if (params.get('node')) {
+    const label = params.get('label');
+    await openNode(KNOWN_LABELS.includes(label) ? label : 'Disease', params.get('node'));
+  } else if (params.get('c')) {
+    const id = params.get('c');
+    show('app');
+    if (await openConversation(id) && params.has('turn')) {
+      const index = Number(params.get('turn'));
+      const turn = state.view?.turns[index];
+      if (turn) showTurnGraph(id, index, turn.question);
+    }
+  } else show('portal', { focus: false });
 }
 
 init();
