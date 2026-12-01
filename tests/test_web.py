@@ -325,6 +325,7 @@ class WebTest(unittest.TestCase):
     def test_serves_the_single_page_ui(self):
         page = self.http.get('/')
         self.assertEqual(page.status_code, 200)
+        self.assertEqual(page.headers['cache-control'], 'no-cache')
         self.assertIn('医学知识图谱问答', page.text)
         # A second line behind rendering everything as text: nothing loads from another origin.
         self.assertEqual(page.headers['content-security-policy'],
@@ -332,7 +333,7 @@ class WebTest(unittest.TestCase):
         # No number about the graph is typed into the page; the UI reads them from /api/status.
         self.assertNotIn('44,111', page.text)
         self.assertNotIn('热度', page.text)
-        for asset in ('styles.css', 'app.js', 'graph-view.js', 'inspector.js', 'quiz.js'):
+        for asset in ('styles.css', 'app.js', 'graph-view.js', 'inspector.js', 'quiz.js', 'infer.js'):
             response = self.http.get(f'/assets/{asset}')
             self.assertEqual(response.status_code, 200, asset)
             # An updated script must never hide behind a copy the browser kept.
@@ -485,3 +486,54 @@ class WebTest(unittest.TestCase):
 
         source = load_record(self.path(conversation['id']), reasoning_effort='low', warn=self.fail)
         self.assertEqual(len(list(replay_turns(source))), 1)
+
+    def test_consultations_and_reverse_infer_stream_report_and_guidance(self):
+        self.assertEqual(self.http.get('/api/consultations').json(), {'consultations': []})
+        self.assertEqual(self.http.post('/api/infer', json={}).status_code, 422)
+
+        empty_conv = self.create()
+        active_conv = self.create()
+        self.llm.chat.completions.create.side_effect = streaming(
+            completion('{"queries":[{"cypher":"MATCH (d:Disease)-[:has_symptom]->(s:Symptom {name: $symptom}) '
+                       'RETURN d.name AS disease","parameters":{"symptom":"口渴"}}]}'),
+            completion('口渴可见于糖尿病等。'),
+        )
+        self.ask(active_conv['id'], '最近总是口渴多尿是怎么回事？')
+
+        consultations = self.http.get('/api/consultations').json()['consultations']
+        self.assertEqual([item['id'] for item in consultations], [active_conv['id']])
+        self.assertNotIn(empty_conv['id'], [item['id'] for item in consultations])
+        self.assertEqual(consultations[0]['questions'], ['最近总是口渴多尿是怎么回事？'])
+
+        self.graph_with(
+            search_table(('口渴', 'Symptom'), ('多尿', 'Symptom'), ('糖尿病', 'Disease')),
+            (r'WHERE s\.name IN \$symptoms',
+             [{'name': '糖尿病', 'matched': ['口渴', '多尿'], 'hits': 2, 'total_symptoms': 5}]),
+            (r'properties\(n\)', [{'props': {'name': '糖尿病', 'cure_department': ['内分泌科'],
+                                             'cure_way': ['饮食控制'], 'prevent': '规律作息。'}}]),
+            (NEIGHBOURS, [group('has_symptom', 'Symptom', ['口渴', '多尿']),
+                          group('need_check', 'Check', ['空腹血糖']),
+                          group('do_eat', 'Food', ['苦瓜']),
+                          group('no_eat', 'Food', ['白糖'])]),
+        )
+        self.llm.chat.completions.create.side_effect = streaming(
+            completion('{"symptoms":["口渴","多尿"],"diseases":[]}'),
+            completion('【线索综合推测】提示关注糖尿病。\n【就医准备建议】建议挂内分泌科查空腹血糖。\n【生活与饮食建议】宜吃苦瓜，忌吃白糖。'),
+        )
+        response = self.http.post('/api/infer', json={'conversation_ids': [active_conv['id']], 'extra_text': ''})
+        self.assertEqual(response.status_code, 200, response.text)
+        events = parse_sse(response.text)
+        names = [name for name, _ in events]
+        self.assertIn('report', names)
+        self.assertEqual(names[-1], 'done')
+
+        report = next(data for name, data in events if name == 'report')
+        self.assertEqual(report['symptoms'], ['口渴', '多尿'])
+        self.assertEqual(report['candidates'][0]['name'], '糖尿病')
+        self.assertEqual(report['visit']['departments'], ['内分泌科'])
+        self.assertEqual(report['visit']['checks'], ['空腹血糖'])
+        self.assertEqual(report['lifestyle']['do_eat'], ['苦瓜'])
+        self.assertEqual(report['lifestyle']['no_eat'], ['白糖'])
+        advice_text = ''.join(data['delta'] for name, data in events if name == 'text')
+        self.assertIn('【就医准备建议】', advice_text)
+        self.assertIn('【生活与饮食建议】', advice_text)

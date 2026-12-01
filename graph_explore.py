@@ -106,6 +106,12 @@ _RELATIONSHIP_COUNT = 'MATCH ()-[r]->() RETURN count(*) AS n'
 _TOP_DISEASES = (
     'MATCH (d:Disease)-[r]-() RETURN d.name AS name, count(r) AS facts '
     'ORDER BY facts DESC, name LIMIT $limit')
+_REVERSE_INFER = (
+    'MATCH (d:Disease)-[:has_symptom]->(s:Symptom) WHERE s.name IN $symptoms '
+    'WITH d, collect(DISTINCT s.name) AS matched, count(DISTINCT s) AS hits '
+    'OPTIONAL MATCH (d)-[:has_symptom]->(all_s:Symptom) '
+    'RETURN d.name AS name, matched, hits, count(DISTINCT all_s) AS total_symptoms '
+    'ORDER BY hits DESC, total_symptoms ASC, name ASC LIMIT $limit')
 
 
 def _overlap(first, second):
@@ -452,3 +458,165 @@ def top_diseases(graph, limit=10):
         return []
     return [{"name": row["name"], "facts": row["facts"]}
             for row in graph.read(_TOP_DISEASES, {"limit": limit}, max_rows=limit)]
+
+
+def _dedupe(items, limit=None):
+    seen, out = set(), []
+    for item in items:
+        text = str(item or "").strip()
+        if text and text not in seen:
+            seen.add(text)
+            out.append(text)
+            if limit is not None and len(out) >= limit:
+                break
+    return out
+
+
+def _group_names(card, rel_type, direction="out"):
+    for group in card.get("groups", ()):
+        if group.get("type") == rel_type and group.get("direction") == direction:
+            return list(group.get("names", ()))
+    return []
+
+
+def _excerpt(text, limit=180):
+    flat = " ".join(str(text or "").split())
+    return f"{flat[:limit]}…" if len(flat) > limit else flat
+
+
+def reverse_infer(graph, symptom_terms=(), disease_terms=(), limit=4):
+    """Infer candidate diseases in reverse from historical symptom clues and gather graph-backed
+    medical-visit and lifestyle guidance."""
+    symptoms = []
+    seen_symptoms = set()
+    for term in _dedupe(symptom_terms, limit=24):
+        for match in search_nodes(graph, term, "Symptom", limit=2):
+            if match["name"] not in seen_symptoms:
+                seen_symptoms.add(match["name"])
+                symptoms.append(match["name"])
+                break
+
+    mentioned_diseases = []
+    seen_diseases = set()
+    for term in _dedupe(disease_terms, limit=12):
+        for match in search_nodes(graph, term, "Disease", limit=1):
+            if match["name"] not in seen_diseases:
+                seen_diseases.add(match["name"])
+                mentioned_diseases.append(match["name"])
+                break
+
+    raw_candidates = []
+    if symptoms and limit > 0:
+        rows = graph.read(_REVERSE_INFER, {"symptoms": symptoms, "limit": limit}, max_rows=limit)
+        for row in rows:
+            if isinstance(row.get("name"), str):
+                raw_candidates.append({
+                    "name": row["name"],
+                    "matched": [s for s in row.get("matched", ()) if isinstance(s, str)],
+                    "hits": int(row.get("hits") or 0),
+                    "total_symptoms": int(row.get("total_symptoms") or 0),
+                })
+
+    existing = {item["name"] for item in raw_candidates}
+    for name in mentioned_diseases:
+        if len(raw_candidates) >= limit:
+            break
+        if name not in existing:
+            existing.add(name)
+            raw_candidates.append({"name": name, "matched": [], "hits": 0, "total_symptoms": 0})
+
+    candidates = []
+    departments, checks, complications, cure_ways = [], [], [], []
+    do_eat, no_eat, recipes, prevents = [], [], [], []
+    for item in raw_candidates[:max(1, min(limit, 4))]:
+        card = node_card(graph, "Disease", item["name"], per_type=8)
+        if card is None:
+            continue
+        props = card.get("properties", {})
+        depts = _group_names(card, "belongs_to", "out")
+        prop_depts = props.get("就诊科室")
+        if isinstance(prop_depts, list):
+            depts = _dedupe([*depts, *prop_depts])
+        elif isinstance(prop_depts, str):
+            depts = _dedupe([*depts, prop_depts])
+        item_checks = _group_names(card, "need_check", "out")
+        item_comp = _group_names(card, "acompany_with", "out")
+        item_do = _group_names(card, "do_eat", "out")
+        item_no = _group_names(card, "no_eat", "out")
+        item_rec = _group_names(card, "recommand_eat", "out")
+        all_sym = _group_names(card, "has_symptom", "out")
+        matched = item["matched"] or [s for s in symptoms if s in set(all_sym)]
+
+        ways = props.get("治疗方式", [])
+        if isinstance(ways, str):
+            ways = [ways]
+        prevent = _excerpt(props.get("预防", ""))
+
+        candidates.append({
+            "name": item["name"],
+            "matched": matched,
+            "hits": len(matched),
+            "total_symptoms": item["total_symptoms"] or len(all_sym),
+            "departments": depts[:4],
+            "checks": item_checks[:6],
+            "do_eat": item_do[:6],
+            "no_eat": item_no[:6],
+            "recipes": item_rec[:4],
+            "complications": item_comp[:5],
+            "cure_way": ways[:4] if isinstance(ways, list) else [],
+            "prevent": prevent,
+            "mentioned": item["name"] in seen_diseases,
+        })
+        departments.extend(depts)
+        checks.extend(item_checks)
+        complications.extend(item_comp)
+        if isinstance(ways, list):
+            cure_ways.extend(ways)
+        do_eat.extend(item_do)
+        no_eat.extend(item_no)
+        recipes.extend(item_rec)
+        if prevent:
+            prevents.append({"disease": item["name"], "text": prevent})
+
+    hubs, nodes, edges, truncated, seen_rels = [], {}, [], [], set()
+    highlight = set(symptoms)
+    for cand in candidates[:3]:
+        highlight.update(cand["departments"][:2])
+        highlight.update(cand["checks"][:3])
+        highlight.update(cand["do_eat"][:2])
+        highlight.update(cand["no_eat"][:2])
+        part = hub_graph(graph, "Disease", cand["name"], hits=highlight,
+                         per_type=10, context=1, max_hits=12)
+        if not part:
+            continue
+        hubs.extend(part["hubs"])
+        for node in part["nodes"]:
+            if node["hub"]:
+                nodes[node["id"]] = node
+            else:
+                nodes.setdefault(node["id"], node)
+        for edge in part["edges"]:
+            ends = (edge["from"], edge["to"]) if edge["direction"] == "out" else (edge["to"], edge["from"])
+            if ends + (edge["type"],) not in seen_rels:
+                seen_rels.add(ends + (edge["type"],))
+                edges.append(edge)
+        truncated.extend(part["truncated"])
+
+    return {
+        "symptoms": symptoms,
+        "mentioned_diseases": mentioned_diseases,
+        "candidates": candidates,
+        "visit": {
+            "departments": _dedupe(departments, 6),
+            "checks": _dedupe(checks, 10),
+            "complications": _dedupe(complications, 8),
+            "cure_ways": _dedupe(cure_ways, 6),
+        },
+        "lifestyle": {
+            "do_eat": _dedupe(do_eat, 10),
+            "no_eat": _dedupe(no_eat, 10),
+            "recipes": _dedupe(recipes, 8),
+            "prevents": prevents[:3],
+        },
+        "graph": {"hubs": hubs, "nodes": list(nodes.values()), "edges": edges, "truncated": truncated},
+    }

@@ -1,11 +1,9 @@
-/* The right-hand panel: lookup, the evidence graph behind a turn, and knowledge cards.
- * All dynamic text goes in through textContent; nothing from the graph or the model is
- * ever parsed as markup.
+/* 右侧图谱面板：搜索节点、展示本轮依据子图与知识卡片。
+ * 动态文本一律经 textContent 写入。
  */
 
 import { createGraphView, swatch, typeOf, typesIn } from './graph-view.js';
 
-/* A ready-made question for a node, used by the "就它提问" button on a card. */
 const ASK = {
   Disease: (name) => `${name}有哪些症状？`,
   Symptom: (name) => `${name}可能是哪些疾病的症状？`,
@@ -18,10 +16,11 @@ const ASK = {
 
 const LONG_TEXT = 160;
 
-function el(tag, className, text) {
+function el(tag, className, content) {
   const node = document.createElement(tag);
   if (className) node.className = className;
-  if (text !== undefined) node.textContent = text;
+  if (content instanceof Node) node.append(content);
+  else if (content !== undefined) node.textContent = content;
   return node;
 }
 
@@ -50,21 +49,20 @@ export function createInspector(root, { api, onAsk }) {
 
   /* ---------- 依据图谱 ---------- */
 
-  function showEvidence(data, { title = '依据图谱', subtitle = '' } = {}) {
+  function showEvidence(data, { title = '依据图谱' } = {}) {
     setTab('graph');
     const nodes = data?.nodes || [];
     const edges = data?.edges || [];
     graphView.render(data);
     find('graph-canvas').hidden = !nodes.length;
     find('graph-title').textContent = title;
-    find('graph-subtitle').textContent = subtitle;
     find('graph-empty').hidden = nodes.length > 0;
 
     const legend = find('graph-legend');
     legend.replaceChildren();
     const byId = new Map(nodes.map((node) => [node.id, node]));
     const rows = new Map();
-    const shown = new Map(); // "hub|relationship|direction" -> nodes on screen
+    const shown = new Map();
     for (const edge of edges) {
       const hubId = byId.get(edge.from)?.hub ? edge.from : edge.to;
       const other = byId.get(edge.from === hubId ? edge.to : edge.from);
@@ -92,18 +90,20 @@ export function createInspector(root, { api, onAsk }) {
       item.append(mark, document.createTextNode(label));
       return item;
     };
-    legend.append(key(false, '本轮证据'), key(true, '图谱邻居'));
+    legend.append(key(false, '本轮证据'), key(true, '邻居'));
 
     const groups = find('graph-groups');
     groups.replaceChildren();
     for (const row of rows.values()) {
       const section = el('section', 'group');
-      // Say so when the picture leaves out nodes the graph has more of.
       const extra = (data.truncated || [])
         .filter((item) => row.links.has(`${item.name}|${item.type}|${item.direction}`))
         .reduce((sum, item) => sum + Math.max(0, item.total - (shown.get(`${item.name}|${item.type}|${item.direction}`) || 0)), 0);
       const heading = el('h3');
-      heading.append(document.createTextNode(row.title), el('span', null, `${row.names.length} 个${extra ? `，另有 ${extra} 个未展开` : ''}`));
+      heading.append(
+        document.createTextNode(row.title),
+        el('span', null, extra ? `${row.names.length} / ${row.names.length + extra}` : `${row.names.length}`),
+      );
       const chips = el('div', 'chips');
       for (const node of row.names) chips.append(chip(node, () => showCard(node.label, node.name)));
       section.append(heading, chips);
@@ -116,7 +116,7 @@ export function createInspector(root, { api, onAsk }) {
   async function showCard(label, name) {
     setTab('card');
     const body = find('card-body');
-    body.replaceChildren(el('div', 'card-loading', '正在读取知识卡片…'));
+    body.replaceChildren(el('div', 'card-loading', '正在读取…'));
     const sequence = ++cardSequence;
     let data;
     try {
@@ -154,11 +154,11 @@ export function createInspector(root, { api, onAsk }) {
       if (long) row.classList.add('is-long');
       row.append(el('dt', null, keyName), el('dd', null, text));
       if (long) {
-        const more = el('button', 'more', '展开全文');
+        const more = el('button', 'more', '展开');
         more.type = 'button';
         more.addEventListener('click', () => {
           row.classList.toggle('is-open');
-          more.textContent = row.classList.contains('is-open') ? '收起' : '展开全文';
+          more.textContent = row.classList.contains('is-open') ? '收起' : '展开';
         });
         row.append(more);
       }
@@ -168,7 +168,7 @@ export function createInspector(root, { api, onAsk }) {
     const sections = card.groups.map((group) => {
       const section = el('section', 'group');
       const heading = el('h3');
-      heading.append(document.createTextNode(group.label), el('span', null, `${group.total} 条`));
+      heading.append(document.createTextNode(group.label), el('span', null, `${group.total}`));
       const chips = el('div', 'chips');
       for (const neighbour of group.names) chips.append(chip({ label: group.target, name: neighbour }, () => showCard(group.target, neighbour)));
       section.append(heading, chips);
@@ -176,7 +176,7 @@ export function createInspector(root, { api, onAsk }) {
     });
     body.replaceChildren(
       title,
-      el('div', 'card-sub', `${typeOf({ label: card.label }).name} · ${card.facts} 条关系`),
+      el('div', 'card-sub', `${typeOf({ label: card.label }).name} · ${card.facts} 条关联`),
       frame,
       legend,
       properties,
@@ -201,7 +201,7 @@ export function createInspector(root, { api, onAsk }) {
     results.replaceChildren();
     if (!candidates.length) {
       results.hidden = false;
-      results.append(el('li', null, el('div', 'empty-note', `图谱里没有找到“${query}”`)));
+      results.append(el('li', null, el('div', 'empty-note', `未找到“${query}”`)));
       return;
     }
     for (const node of candidates) {

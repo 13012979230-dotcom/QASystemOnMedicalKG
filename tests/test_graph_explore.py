@@ -4,7 +4,7 @@ import unittest
 import graph_explore
 from graph_explore import (
     build_quiz, check_quiz, evidence_graph, graph_stats, hub_graph, neighborhood, node_card,
-    search_nodes, top_diseases,
+    reverse_infer, search_nodes, top_diseases,
 )
 from support import FakeGraph, NEIGHBOURS, POOL, SIMILAR, group, neighbour_table, search_table
 
@@ -311,3 +311,66 @@ class PublicVocabularyTest(unittest.TestCase):
     def test_public_names_cover_every_label_and_relationship(self):
         self.assertEqual(graph_explore.LABEL_NAMES["Disease"], "疾病")
         self.assertEqual(graph_explore.REL_NAMES["need_check"], "诊断检查")
+
+
+class ReverseInferTest(unittest.TestCase):
+    def test_reverse_infer_ranks_candidates_and_aggregates_visit_and_lifestyle_guidance(self):
+        vocab = (("口渴", "Symptom"), ("多尿", "Symptom"), ("发热", "Symptom"), ("糖尿病", "Disease"), ("感冒", "Disease"))
+        inferred_rows = [
+            {"name": "糖尿病", "matched": ["口渴", "多尿"], "hits": 2, "total_symptoms": 6},
+            {"name": "感冒", "matched": ["发热"], "hits": 1, "total_symptoms": 5},
+        ]
+        props_by_name = {
+            "糖尿病": {"name": "糖尿病", "cure_department": ["内分泌科"], "cure_way": ["药物治疗", "饮食控制"],
+                    "prevent": "控制总热量摄入，规律运动。"},
+            "感冒": {"name": "感冒", "cure_department": ["呼吸内科"], "cure_way": ["对症治疗"], "prevent": "注意保暖。"},
+        }
+        neighbours = {
+            "糖尿病": [
+                group("has_symptom", "Symptom", ["口渴", "多尿", "消瘦"]),
+                group("belongs_to", "Department", ["内分泌科"]),
+                group("need_check", "Check", ["空腹血糖", "糖化血红蛋白"]),
+                group("acompany_with", "Disease", ["糖尿病肾病"]),
+                group("do_eat", "Food", ["苦瓜", "燕麦"]),
+                group("no_eat", "Food", ["白糖", "蜂蜜"]),
+                group("recommand_eat", "Food", ["苦瓜炒蛋"]),
+            ],
+            "感冒": [
+                group("has_symptom", "Symptom", ["发热", "鼻塞"]),
+                group("need_check", "Check", ["血常规"]),
+            ],
+        }
+        graph = FakeGraph(
+            search_table(*vocab),
+            (r"WHERE s\.name IN \$symptoms", inferred_rows),
+            (r"properties\(n\)", lambda cypher, params: [{"props": props_by_name[params["name"]]}]
+             if params["name"] in props_by_name else []),
+            neighbour_table(neighbours),
+        )
+
+        report = reverse_infer(graph, symptom_terms=["口渴", "多尿", "发烧"], limit=4)
+        self.assertEqual(report["symptoms"], ["口渴", "多尿", "发热"])
+        self.assertEqual([item["name"] for item in report["candidates"]], ["糖尿病", "感冒"])
+        self.assertEqual(report["candidates"][0]["hits"], 2)
+        self.assertEqual(report["visit"]["departments"], ["内分泌科", "呼吸内科"])
+        self.assertEqual(report["visit"]["checks"], ["空腹血糖", "糖化血红蛋白", "血常规"])
+        self.assertEqual(report["visit"]["complications"], ["糖尿病肾病"])
+        self.assertEqual(report["lifestyle"]["do_eat"], ["苦瓜", "燕麦"])
+        self.assertEqual(report["lifestyle"]["no_eat"], ["白糖", "蜂蜜"])
+        self.assertEqual(report["lifestyle"]["recipes"], ["苦瓜炒蛋"])
+        self.assertEqual(report["lifestyle"]["prevents"][0],
+                         {"disease": "糖尿病", "text": "控制总热量摄入，规律运动。"})
+        self.assertEqual([hub["name"] for hub in report["graph"]["hubs"]], ["糖尿病", "感冒"])
+
+    def test_reverse_infer_falls_back_to_mentioned_diseases_when_no_symptoms_match(self):
+        graph = FakeGraph(
+            search_table(("糖尿病", "Disease")),
+            (r"properties\(n\)", [{"props": {"name": "糖尿病", "cure_department": ["内分泌科"]}}]),
+            neighbour_table({"糖尿病": [group("do_eat", "Food", ["苦瓜"])]}),
+        )
+        report = reverse_infer(graph, symptom_terms=[], disease_terms=["糖尿病"])
+        self.assertEqual(report["mentioned_diseases"], ["糖尿病"])
+        self.assertEqual(len(report["candidates"]), 1)
+        self.assertTrue(report["candidates"][0]["mentioned"])
+        self.assertEqual(report["visit"]["departments"], ["内分泌科"])
+        self.assertEqual(report["lifestyle"]["do_eat"], ["苦瓜"])

@@ -1,6 +1,7 @@
 """Graph-grounded medical QA via DeepSeek's OpenAI-compatible API."""
 
 import json
+import os
 from collections import deque
 from collections.abc import Mapping
 from time import perf_counter
@@ -333,6 +334,7 @@ class QA:
         self._graph = graph
         self._mode = mode
         self._reasoning_effort = reasoning_effort
+        self._model = os.getenv("DEEPSEEK_MODEL", "").strip() or _MODEL
         self._multi_turn = multi_turn and mode == "agent"
         self._on_query = on_query
         self._on_reasoning = on_reasoning
@@ -374,7 +376,7 @@ class QA:
     def ask(self, question: str) -> str:
         record = None if self._on_record is None else {
             "event": "turn", "question": question, "status": "completed",
-            "reasoning_effort": self._reasoning_effort, "model": _MODEL,
+            "reasoning_effort": self._reasoning_effort, "model": self._model,
             "requests": [], "queries": [],
         }
         self._last_status = None
@@ -428,7 +430,7 @@ class QA:
         """One model request; when ``text_sink`` is given the completion is streamed."""
         started = perf_counter() if record is not None else None
         response = None
-        request = dict(model=_MODEL, messages=messages, reasoning_effort=self._reasoning_effort,
+        request = dict(model=self._model, messages=messages, reasoning_effort=self._reasoning_effort,
                        max_tokens=8192, **options)
         try:
             response = (_streamed_completion(self._client, request, text_sink, self._on_reasoning)

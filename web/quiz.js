@@ -1,4 +1,4 @@
-/* 猜疾病：看症状，猜疾病。题目、答案和解释都来自图谱本身，不需要模型。 */
+/* 猜疾病：看症状，猜疾病。题目、答案和解释都来自图谱本身。 */
 
 import { createGraphView, swatch, typesIn } from './graph-view.js';
 
@@ -14,7 +14,7 @@ function el(tag, className, text) {
 export function createQuiz(root, { api, onOpenCard }) {
   let tally = read();
   let quiz = null;
-  let round = 0; // ignores answers to rounds that were left before the request returned
+  let round = 0;
 
   function read() {
     try {
@@ -28,17 +28,15 @@ export function createQuiz(root, { api, onOpenCard }) {
     try {
       localStorage.setItem(STORE, JSON.stringify(tally));
     } catch (error) {
-      /* storage may be unavailable; the score then simply does not persist */
+      /* ignore unavailable storage */
     }
   }
 
-  const scoreLine = () => (tally.rounds ? `已答 ${tally.rounds} 题 · 答对 ${tally.right} 题` : '还没有答题记录');
+  const scoreLine = () => (tally.rounds ? `${tally.right} / ${tally.rounds} 正确` : '准备就绪');
 
   function shell() {
     const head = el('header', 'quiz-head');
-    const title = el('div');
-    title.append(el('h1', null, '猜疾病'), el('p', null, '根据图谱里记录的症状，猜出这是哪种疾病。题目、答案和解释都来自图谱。'));
-    head.append(title, el('div', 'quiz-score', scoreLine()));
+    head.append(el('h1', null, '猜疾病'), el('div', 'quiz-score', scoreLine()));
     const main = el('div', 'quiz-main');
     const left = el('div', 'panel flush');
     const right = el('aside', 'quiz-side');
@@ -47,17 +45,7 @@ export function createQuiz(root, { api, onOpenCard }) {
     return { left, right };
   }
 
-  const rules = () => {
-    const box = el('div', 'panel flush');
-    const list = el('ul');
-    for (const line of [
-      '每题给出同一种疾病的 4 个症状，从 4 个疾病中选出它。',
-      '干扰选项是图谱里与答案有共同症状的疾病，所以并不容易。',
-      '答完后右侧会画出答案在图谱里的症状，答错时会说明你选的那个为什么像。',
-    ]) list.append(el('li', null, line));
-    box.append(el('h2', null, '怎么玩'), list);
-    return box;
-  };
+  const placeholder = () => el('div', 'panel quiz-placeholder', '作答后展示该疾病的症状关联图谱');
 
   const retry = (again) => {
     const button = el('button', 'btn', '重试');
@@ -74,17 +62,16 @@ export function createQuiz(root, { api, onOpenCard }) {
       clues.append(item);
     });
     const options = el('div', 'options');
-    const buttons = quiz.options.map((name) => {
+    quiz.options.forEach((name) => {
       const button = el('button', 'option');
       button.type = 'button';
       button.dataset.name = name;
       button.append(el('span', null, name), el('span', 'mark'));
       button.addEventListener('click', () => pick(name, left, right));
       options.append(button);
-      return button;
     });
-    left.replaceChildren(el('h2', null, '以下 4 个症状属于哪种疾病？'), clues, options);
-    right.replaceChildren(rules());
+    left.replaceChildren(el('h2', null, '以下 4 个症状对应哪种疾病？'), clues, options);
+    right.replaceChildren(placeholder());
   }
 
   async function pick(name, left, right) {
@@ -106,28 +93,27 @@ export function createQuiz(root, { api, onOpenCard }) {
       const value = button.dataset.name;
       button.classList.toggle('is-right', value === result.answer);
       button.classList.toggle('is-wrong', value === name && !result.correct);
-      button.querySelector('.mark').textContent = value === result.answer ? '答案' : value === name ? '你的选择' : '';
+      button.querySelector('.mark').textContent = value === result.answer ? '答案' : value === name ? '已选' : '';
     }
 
     const verdict = el('div', `verdict ${result.correct ? 'is-right' : 'is-wrong'}`);
-    verdict.append(el('strong', null, result.correct ? `答对了，就是「${result.answer}」。` : `正确答案是「${result.answer}」。`));
-    if (!result.correct) {
-      verdict.append(el('span', null, result.shared.length
-        ? `你选的「${name}」与它有 ${result.shared.length} 个共同症状：${result.shared.join('、')}，所以容易混淆。`
-        : `图谱里没有记录「${name}」与它的共同症状。`));
+    verdict.append(el('strong', null, result.correct ? `回答正确：${result.answer}` : `正确答案：${result.answer}`));
+    if (!result.correct && result.shared.length) {
+      verdict.append(el('span', null, `「${name}」与答案共有症状：${result.shared.join('、')}`));
     }
     const actions = el('div', 'actions');
     const next = el('button', 'btn primary', '下一题');
     next.type = 'button';
     next.addEventListener('click', () => start());
-    const card = el('button', 'btn', '查看它的知识卡片');
+    const card = el('button', 'btn', '知识卡片');
     card.type = 'button';
     card.addEventListener('click', () => onOpenCard('Disease', result.answer));
     actions.append(next, card);
     verdict.append(actions);
     left.append(verdict);
 
-    right.replaceChildren(el('h2', null, '答案在图谱里的症状'));
+    const sidePanel = el('div', 'panel flush');
+    sidePanel.append(el('h2', null, `${result.answer} · 关联症状`));
     const frame = el('div', 'graph-frame');
     const view = createGraphView(frame, { onClick: (node) => onOpenCard(node.label, node.name) });
     view.render(payload.graph);
@@ -137,14 +123,15 @@ export function createQuiz(root, { api, onOpenCard }) {
       item.append(swatch(type.label), document.createTextNode(type.name));
       legend.append(item);
     }
-    right.append(frame, legend, el('p', 'note', '带描边的是题目给出的症状；点任意节点可以打开它的知识卡片。'));
+    sidePanel.append(frame, legend);
+    right.replaceChildren(sidePanel);
   }
 
   async function start() {
     const sequence = ++round;
     const { left, right } = shell();
-    left.append(el('div', 'card-loading', '正在从图谱里出题…'));
-    right.append(rules());
+    left.append(el('div', 'card-loading', '正在出题…'));
+    right.append(placeholder());
     let data;
     try {
       data = (await api('/api/quiz')).quiz;

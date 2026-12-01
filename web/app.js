@@ -1,15 +1,16 @@
 /* 医学知识图谱问答 · 界面逻辑
  *
- * 三个屏：门户首页、问答工作台（会话｜对话｜图谱面板）、猜疾病。
- * 页面上出现的每个数字都来自 /api/status，也就是图谱本身；这里没有任何写死的统计。
- * 所有动态文本都通过 textContent 写入，模型输出和图谱内容一律不会被当作标记解析。
+ * 四个视图：门户首页、问答工作台、历史咨询反向推测、猜疾病。
+ * 所有统计数字均实时读取自 /api/status；所有动态文本均通过 textContent 写入。
  */
 
 import { TYPES, createGraphView, swatch } from './graph-view.js';
+import { createInfer } from './infer.js';
 import { createInspector } from './inspector.js';
 import { createQuiz } from './quiz.js';
 
 const $ = (id) => document.getElementById(id);
+const SVG_NS = 'http://www.w3.org/2000/svg';
 const THEME_KEY = 'medical-kg-theme';
 const MODE_KEY = 'medical-kg-mode';
 const EFFORT_KEY = 'medical-kg-effort';
@@ -20,13 +21,13 @@ const WIDE = '(min-width: 1200px)';
 
 const state = { conversations: [], current: null, view: null, node: null, busy: false, pending: false, poll: 0 };
 const preferred = { mode: 'agent', effort: 'none' };
-const graphs = new Map(); // "conversation:turn" -> evidence graph already fetched
+const graphs = new Map();
 
 const PROMPTS = [
-  { text: '腰疼可能是哪些疾病的症状？', why: '口语说法，看它怎样换成图谱里的名称' },
-  { text: '高血压和糖尿病共同的并发症有哪些？', why: '一个问题里有两个疾病' },
-  { text: '乳腺癌应该做哪些检查？忌吃什么？', why: '一个问题的两个侧面' },
-  { text: '感冒和过敏性鼻炎在症状上有什么区别？', why: '比较类问题' },
+  '腰疼可能是哪些疾病的症状？',
+  '高血压和糖尿病共同的并发症有哪些？',
+  '乳腺癌应该做哪些检查？忌吃什么？',
+  '感冒和过敏性鼻炎在症状上有什么区别？',
 ];
 const EXAMPLES = ['乳腺癌的症状有哪些？', '腰疼可能是哪些疾病的症状？', '痛风患者忌吃什么食物？', '高血压常见的并发症有哪些？'];
 const FEATURED = ['肺炎', '糖尿病', '高血压', '感冒'];
@@ -41,31 +42,31 @@ function el(tag, className, text) {
   return node;
 }
 
-const format = (value) => (value == null ? '—' : Number(value).toLocaleString('en-US'));
-
-function oneLine(text, limit = 90) {
-  const flat = String(text || '').replace(/\s+/g, ' ').trim();
-  return flat.length > limit ? `${flat.slice(0, limit)}…` : flat;
+function svgEl(tag, attrs = {}) {
+  const node = document.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+  return node;
 }
+
+const format = (value) => (value == null ? '—' : Number(value).toLocaleString('en-US'));
 
 const compact = (value) => (value >= 1000 ? `${(value / 1000).toFixed(1).replace(/\.0$/, '')}k` : String(value));
 
 function usageText(usage) {
   if (!usage) return '';
   const parts = [];
-  if (usage.elapsed_ms != null) parts.push(`耗时 ${(usage.elapsed_ms / 1000).toFixed(1)} 秒`);
+  if (usage.elapsed_ms != null) parts.push(`${(usage.elapsed_ms / 1000).toFixed(1)}s`);
   if (usage.prompt_tokens != null || usage.completion_tokens != null) {
-    parts.push(`输入 ${compact(usage.prompt_tokens || 0)} / 输出 ${compact(usage.completion_tokens || 0)} tokens`);
+    parts.push(`${compact((usage.prompt_tokens || 0) + (usage.completion_tokens || 0))} tokens`);
   }
-  if (usage.prompt_cache_hit_tokens) parts.push(`缓存命中 ${compact(usage.prompt_cache_hit_tokens)}`);
   return parts.join(' · ');
 }
 
 const metaText = (view) => {
   if (!view) return '';
-  const mode = view.mode === 'agent' ? '智能体 · 支持追问' : '流水线 · 逐问独立';
-  const effort = !view.effort || view.effort === 'none' ? '未开推理' : `推理深度 ${view.effort}`;
-  return `${mode} · ${effort}`;
+  const mode = view.mode === 'agent' ? '智能体' : '流水线';
+  const effort = !view.effort || view.effort === 'none' ? '' : ` · 推理 ${view.effort}`;
+  return `${mode}${effort}`;
 };
 
 function read(key) {
@@ -80,7 +81,7 @@ function write(key, value) {
   try {
     localStorage.setItem(key, value);
   } catch (error) {
-    /* storage may be unavailable; the preference then simply does not persist */
+    /* ignore unavailable storage */
   }
 }
 
@@ -91,7 +92,6 @@ async function api(path, options = {}) {
   return response.json();
 }
 
-// An id typed into the address bar can hold anything; it is one path segment, nothing more.
 const conversationUrl = (id, rest = '') => `/api/conversations/${encodeURIComponent(id)}${rest}`;
 
 async function errorMessage(response) {
@@ -100,7 +100,7 @@ async function errorMessage(response) {
     if (typeof body.detail === 'string') return body.detail;
     if (Array.isArray(body.detail)) return body.detail.map((item) => item.msg).join('；');
   } catch (error) {
-    /* fall through to the status code */
+    /* fall through */
   }
   return `请求失败（${response.status}）`;
 }
@@ -113,8 +113,8 @@ function scrollToBottom(force) {
 
 function autoGrow() {
   const input = $('input');
-  input.style.height = 'auto';
-  input.style.height = `${Math.min(input.scrollHeight, 160)}px`;
+  const lines = Math.min(5, Math.max(1, input.value.split('\n').length));
+  input.rows = lines;
 }
 
 function showError(message) {
@@ -170,10 +170,11 @@ function setInspector(on, { remember = true } = {}) {
 
 let screen = 'portal';
 
-function show(next, { focus = true } = {}) {
+function show(next, { focus = true, inferOptions = null } = {}) {
   screen = next;
   $('portal').hidden = next !== 'portal';
   $('app').hidden = next !== 'app';
+  $('infer-screen').hidden = next !== 'infer';
   $('quiz-screen').hidden = next !== 'quiz';
   document.body.dataset.screen = next;
   document.body.classList.remove('sidebar-open');
@@ -182,12 +183,14 @@ function show(next, { focus = true } = {}) {
   syncUrl();
   if (next === 'app' && focus) $('input').focus();
   if (next === 'quiz') quiz.start();
+  if (next === 'infer') infer.open(inferOptions || {});
   if (next === 'portal') refreshStatus();
 }
 
 function syncUrl() {
   const params = new URLSearchParams();
   if (screen === 'quiz') params.set('screen', 'quiz');
+  else if (screen === 'infer') params.set('screen', 'infer');
   else if (screen === 'app') {
     if (state.node) {
       params.set('node', state.node.name);
@@ -200,7 +203,7 @@ function syncUrl() {
   history.replaceState(null, '', query ? `?${query}` : location.pathname);
 }
 
-/* ---------- 门户首页：全部读取图谱的真实数据 ---------- */
+/* ---------- 门户首页 ---------- */
 
 const portalGraph = createGraphView($('portal-graph'));
 portalGraph.ambient(true);
@@ -215,10 +218,9 @@ async function refreshStatus() {
     if (sequence !== statusRequest) return;
     pill.hidden = false;
     pill.classList.remove('is-off');
-    text.textContent = `图谱在线 · 只读 · ${format(status.graph.nodes)} 个节点`;
+    text.textContent = `只读在线 · ${format(status.graph.nodes)} 节点`;
     const values = [status.graph.nodes, status.graph.relationships, status.graph.labels?.Disease];
     [...$('portal-stats').querySelectorAll('.stat dd')].forEach((tile, index) => { tile.textContent = format(values[index]); });
-    $('side-status').textContent = `${format(status.graph.nodes)} 个节点 · ${format(status.graph.relationships)} 条关系`;
     renderRank(status.top_diseases || []);
 
     const featured = FEATURED.find((name) => status.top_diseases.some((item) => item.name === name))
@@ -227,13 +229,11 @@ async function refreshStatus() {
     const node = await api(`/api/node?label=Disease&name=${encodeURIComponent(featured)}&per=5`);
     if (sequence !== statusRequest || screen !== 'portal') return;
     portalGraph.render(node.graph, { labels: 'all' });
-    $('portal-graph-caption').textContent = `实时读取：「${featured}」在图谱中的邻居`;
   } catch (error) {
     if (sequence !== statusRequest) return;
     pill.hidden = false;
     pill.classList.add('is-off');
-    text.textContent = `图谱不可用：${error.message}`;
-    $('portal-graph-caption').textContent = '图谱暂时不可用，请确认 Neo4j 已经启动。';
+    text.textContent = `图谱离线`;
   }
 }
 
@@ -244,15 +244,18 @@ function renderRank(items) {
   items.forEach((item, index) => {
     const button = el('button');
     button.type = 'button';
-    button.title = `打开「${item.name}」的知识卡片`;
-    const track = el('div', 'track');
-    const bar = el('i');
-    bar.style.width = `${Math.round((item.facts / top) * 100)}%`;
-    track.append(bar);
+    button.title = `查看「${item.name}」`;
+    const pct = Math.max(6, Math.round((item.facts / top) * 100));
+    const barSvg = svgEl('svg', { class: 'rank-bar', viewBox: '0 0 100 6', preserveAspectRatio: 'none', 'aria-hidden': 'true' });
+    barSvg.append(
+      svgEl('rect', { class: 'rank-bar-bg', x: '0', y: '0', width: '100', height: '6', rx: '3' }),
+      svgEl('rect', { class: 'rank-bar-fill', x: '0', y: '0', width: String(pct), height: '6', rx: '3' }),
+    );
     button.append(
       el('span', 'no', String(index + 1).padStart(2, '0')),
-      el('span', 'name', item.name), track,
-      el('span', 'facts', `${format(item.facts)} 条关系`),
+      el('span', 'name', item.name),
+      barSvg,
+      el('span', 'facts', format(item.facts)),
     );
     button.addEventListener('click', () => openNode('Disease', item.name));
     const row = el('li');
@@ -264,14 +267,21 @@ function renderRank(items) {
 function renderPrompts() {
   const list = $('prompts');
   list.replaceChildren();
-  for (const item of PROMPTS) {
+  for (const question of PROMPTS) {
     const button = el('button');
     button.type = 'button';
-    const text = el('span', 'prompt-text');
-    text.append(el('strong', null, item.text), el('span', 'prompt-why', item.why));
-    button.append(text);
-    button.insertAdjacentHTML('beforeend', '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 10h12M11 5l5 5-5 5" stroke="currentColor" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>');
-    button.addEventListener('click', () => fillQuestion(item.text));
+    button.append(el('span', 'prompt-title', question));
+    const arrow = svgEl('svg', { viewBox: '0 0 20 20', 'aria-hidden': 'true' });
+    arrow.append(svgEl('path', {
+      d: 'M4 10h12M11 5l5 5-5 5',
+      stroke: 'currentColor',
+      'stroke-width': '1.6',
+      fill: 'none',
+      'stroke-linecap': 'round',
+      'stroke-linejoin': 'round',
+    }));
+    button.append(arrow);
+    button.addEventListener('click', () => fillQuestion(question));
     const row = el('li');
     row.append(button);
     list.append(row);
@@ -279,7 +289,7 @@ function renderPrompts() {
 }
 
 async function openNode(label, name) {
-  if (!state.current) resetToEmpty(); // a blank conversation column when a card is opened directly
+  if (!state.current) resetToEmpty();
   state.node = { label, name };
   show('app', { focus: false });
   setInspector(true);
@@ -300,14 +310,14 @@ function renderList() {
   const history = $('history');
   history.replaceChildren();
   if (!state.conversations.length) {
-    history.append(el('div', 'history-empty', '还没有对话。提一个问题，它会出现在这里。'));
+    history.append(el('div', 'history-empty', '暂无对话'));
   }
   for (const conversation of state.conversations) {
     const item = el('div', `history-item${conversation.id === state.current ? ' active' : ''}`);
     const open = el('button', 'open', conversation.title);
     open.type = 'button';
     open.title = conversation.title;
-    if (conversation.turn_count) open.append(el('small', null, `${conversation.turn_count} 轮`));
+    if (conversation.turn_count) open.append(el('small', null, `${conversation.turn_count}`));
     open.addEventListener('click', async () => {
       document.body.classList.remove('sidebar-open');
       removeBackdrop('sidebar');
@@ -328,7 +338,6 @@ function renderList() {
 function emptyBox() {
   const box = el('div', 'empty');
   box.append(el('h2', null, '向医学知识图谱提问'));
-  box.append(el('p', null, '回答只依据本地图谱。右侧面板会画出每个答案用到的节点，可以点开继续看、继续问。'));
   const examples = el('div', 'examples');
   for (const question of EXAMPLES) {
     const button = el('button', null, question);
@@ -373,7 +382,7 @@ function resetToEmpty() {
   state.pending = false;
   clearTimeout(state.poll);
   $('title').textContent = '新对话';
-  $('meta').textContent = `${preferred.mode === 'agent' ? '智能体' : '流水线'} · 准备就绪`;
+  $('meta').textContent = preferred.mode === 'agent' ? '智能体' : '流水线';
   $('thread-inner').replaceChildren(emptyBox());
   updateComposer();
   renderList();
@@ -428,7 +437,7 @@ async function createConversation() {
 }
 
 async function removeConversation(id, title) {
-  if (!confirm(`删除「${title}」？此操作不可恢复。`)) return;
+  if (!confirm(`删除「${title}」？`)) return;
   try {
     await api(conversationUrl(id), { method: 'DELETE' });
   } catch (error) {
@@ -467,7 +476,7 @@ function renderPending(pending) {
   wrap.append(el('div', 'question', pending.question));
   const card = el('div', 'answer-card');
   const status = el('div', 'status-line');
-  status.append(el('span', 'spinner'), document.createTextNode('上一轮还在生成，请稍候'));
+  status.append(el('span', 'spinner'), document.createTextNode('正在生成回答…'));
   card.append(status);
   wrap.append(card);
   return wrap;
@@ -490,21 +499,21 @@ function staticChip(node) {
 function renderStep(step) {
   if (step.kind === 'reasoning') {
     const details = el('details', 'step');
-    details.append(el('summary', null, `思考 · ${step.text.length} 字`), el('pre', null, step.text));
+    details.append(el('summary', null, `推理 · ${step.text.length} 字`), el('pre', null, step.text));
     return details;
   }
   const box = el('div', 'step');
   const head = el('div', 'step-head');
   if (step.kind === 'search') {
-    head.append(el('strong', null, '查找相近的实体'), el('span', null, step.keyword || ''));
+    head.append(el('strong', null, '实体匹配'), el('span', null, step.keyword || ''));
     box.append(head);
     const chips = el('div', 'chips');
     for (const node of step.candidates || []) chips.append(staticChip(node));
-    box.append(chips.childNodes.length ? chips : el('span', 'step-label', '图谱里没有相近的名称'));
+    box.append(chips.childNodes.length ? chips : el('span', 'step-label', '无匹配节点'));
     return box;
   }
   if (step.kind === 'repair') {
-    head.append(el('strong', null, '查空之后的一次补救'));
+    head.append(el('strong', null, '查询修正'));
     box.append(head);
     for (const attempt of step.attempts || []) {
       box.append(field(attempt.outcome || '', attempt.cypher || ''));
@@ -512,18 +521,18 @@ function renderStep(step) {
     const chips = el('div', 'chips');
     for (const [keyword, candidates] of Object.entries(step.candidates || {})) {
       for (const node of candidates) chips.append(staticChip(node));
-      if (!candidates.length) chips.append(el('span', 'step-label', `“${keyword}”没有相近的名称`));
+      if (!candidates.length) chips.append(el('span', 'step-label', `“${keyword}”无候选`));
     }
-    box.append(el('div', 'step-label', '提供给模型参考的图谱名称'), chips);
+    box.append(chips);
     return box;
   }
   const result = step.result || {};
   const failed = typeof result.error === 'string';
   const rows = Array.isArray(result.rows) ? result.rows : [];
-  head.append(el('strong', null, failed ? '图谱查询失败' : `图谱查询 · 命中 ${rows.length} 行${result.truncated ? ' · 已截断' : ''}`));
+  head.append(el('strong', null, failed ? '查询失败' : `Cypher · ${rows.length} 行${result.truncated ? '（截断）' : ''}`));
   if (failed) head.append(el('span', 'fail', result.error));
   box.append(head, field('Cypher', step.cypher || ''), field('参数', JSON.stringify(step.parameters || {})));
-  if (!failed) box.append(field('图谱返回', JSON.stringify(rows, null, 1)));
+  if (!failed) box.append(field('结果', JSON.stringify(rows, null, 1)));
   return box;
 }
 
@@ -531,21 +540,19 @@ function renderSteps(steps) {
   const details = el('details', 'steps');
   const queries = steps.filter((step) => step.kind === 'query').length;
   const searches = steps.filter((step) => step.kind === 'search').length;
-  details.append(el('summary', null, `过程 · ${queries} 次图谱查询${searches ? ` · ${searches} 次实体搜索` : ''}`));
+  details.append(el('summary', null, `检索过程 · ${queries} 次查询${searches ? ` · ${searches} 次匹配` : ''}`));
   const list = el('div', 'step-list');
   for (const step of steps) list.append(renderStep(step));
   details.append(list);
   return details;
 }
 
-function evidenceOptions(question, graph) {
+function evidenceOptions(graph) {
   const hubs = (graph?.hubs || []).map((hub) => hub.name).join('、');
-  if (!hubs) return { title: '依据图谱', subtitle: '' };
-  const hits = (graph.nodes || []).filter((node) => node.hit).length;
-  return { title: `依据：${hubs}`, subtitle: `${hits} 个证据节点 · 来自“${oneLine(question, 26)}”` };
+  return { title: hubs ? `依据：${hubs}` : '依据图谱' };
 }
 
-async function showTurnGraph(id, index, question) {
+async function showTurnGraph(id, index) {
   setInspector(true);
   const key = `${id}:${index}`;
   try {
@@ -554,42 +561,40 @@ async function showTurnGraph(id, index, question) {
     showError(error.message);
     return;
   }
-  inspector.showEvidence(graphs.get(key), evidenceOptions(question, graphs.get(key)));
+  inspector.showEvidence(graphs.get(key), evidenceOptions(graphs.get(key)));
 }
 
 function renderTurn(turn, index, id, partial = '') {
   const wrap = el('div', 'turn');
   wrap.append(el('div', 'question', turn.question));
   const card = el('div', 'answer-card');
-  card.append(el('div', 'answer-head', '图谱助手'));
   const steps = Array.isArray(turn.steps) ? turn.steps : [];
   if (steps.length) card.append(renderSteps(steps));
   if (!turn.answer && partial) card.append(el('div', 'answer-text is-partial', partial));
-  if (turn.error) card.append(el('div', 'failed', `本轮失败：${turn.error}`));
+  if (turn.error) card.append(el('div', 'failed', turn.error));
   else if (!turn.answer && turn.status === 'failed') card.append(el('div', 'failed', '本轮失败。'));
-  else if (!turn.answer && turn.status === 'incomplete') card.append(el('div', 'failed', '本轮未完成：已达到图谱查询上限。'));
+  else if (!turn.answer && turn.status === 'incomplete') card.append(el('div', 'failed', '已达到图谱查询上限。'));
   if (turn.answer) card.append(el('div', 'answer-text', turn.answer));
   const foot = el('div', 'turn-foot');
   const usage = usageText(turn.usage);
   if (usage) foot.append(el('span', null, usage));
-  const button = el('button', 'btn small', '依据图谱');
+  const button = el('button', 'btn small', '查看图谱依据');
   button.type = 'button';
-  button.addEventListener('click', () => showTurnGraph(id, index, turn.question));
+  button.addEventListener('click', () => showTurnGraph(id, index));
   foot.append(button);
   card.append(foot);
   wrap.append(card);
   return wrap;
 }
 
-/* ---------- 流式的一轮 ---------- */
+/* ---------- 流式问答 ---------- */
 
 function startLive(question) {
   const wrap = el('div', 'turn');
   wrap.append(el('div', 'question', question));
   const card = el('div', 'answer-card is-streaming');
-  card.append(el('div', 'answer-head', '图谱助手'));
   const details = el('details', 'steps');
-  const summary = el('summary', null, '过程');
+  const summary = el('summary', null, '检索过程');
   const list = el('div', 'step-list');
   details.append(summary, list);
   const status = el('div', 'status-line');
@@ -600,15 +605,15 @@ function startLive(question) {
   $('thread-inner').append(wrap);
   scrollToBottom(true);
   const counts = { query: 0, search: 0 };
-  const notes = []; // text that turned out to be commentary, dimmed until the turn is rendered
-  let answer = null; // the answer being written
+  const notes = [];
+  let answer = null;
   return {
     wrap, card, graph: null,
     addStep(step) {
       list.append(renderStep(step));
       if (step.kind === 'query') counts.query += 1;
       if (step.kind === 'search') counts.search += 1;
-      summary.textContent = `过程 · ${counts.query} 次图谱查询${counts.search ? ` · ${counts.search} 次实体搜索` : ''}`;
+      summary.textContent = `检索过程 · ${counts.query} 次查询${counts.search ? ` · ${counts.search} 次匹配` : ''}`;
       scrollToBottom(true);
     },
     setStatus(text) {
@@ -621,7 +626,6 @@ function startLive(question) {
       answer.textContent += delta;
       scrollToBottom();
     },
-    // Commentary is closed where it stands; the answer that follows is written in a fresh element.
     endText(final) {
       if (answer && !final) {
         answer.classList.add('is-note');
@@ -629,7 +633,6 @@ function startLive(question) {
         answer = null;
       }
     },
-    // An answer cut short keeps the text that arrived; only commentary is dropped with its failure.
     partial() {
       return answer ? answer.textContent : '';
     },
@@ -669,7 +672,7 @@ async function streamTurn(id, question, live) {
     text_end: (data) => live.endText(data.final),
     graph: (data) => {
       live.graph = data;
-      if (inspectorOn()) inspector.showEvidence(data, evidenceOptions(question, data));
+      if (inspectorOn()) inspector.showEvidence(data, evidenceOptions(data));
     },
     turn: (data) => finishLive(live, data, id),
     error: (data) => live.fail(data.message),
@@ -748,13 +751,31 @@ const quiz = createQuiz($('quiz-body'), {
   onOpenCard: (label, name) => openNode(label, name),
 });
 
+const infer = createInfer($('infer-body'), {
+  api,
+  errorMessage,
+  onOpenCard: (label, name) => openNode(label, name),
+});
+
 function bind() {
   for (const button of document.querySelectorAll('.theme-toggle')) button.addEventListener('click', toggleTheme);
   for (const button of document.querySelectorAll('[data-nav="portal"]')) {
     button.addEventListener('click', () => show('portal', { focus: false }));
   }
   $('enter-qa').addEventListener('click', () => { resetToEmpty(); show('app'); });
+  $('enter-infer').addEventListener('click', () => show('infer', { focus: false }));
   $('enter-quiz').addEventListener('click', () => show('quiz', { focus: false }));
+  $('infer-to-qa').addEventListener('click', () => show('app'));
+  $('sidebar-infer').addEventListener('click', () => {
+    show('infer', { focus: false, inferOptions: state.current ? { preferIds: [state.current] } : {} });
+  });
+  $('chat-infer').addEventListener('click', () => {
+    const hasTurns = Boolean(state.current && state.view?.turns?.length);
+    show('infer', {
+      focus: false,
+      inferOptions: state.current ? { preferIds: [state.current], autoRun: hasTurns } : {},
+    });
+  });
 
   $('new').addEventListener('click', () => {
     resetToEmpty();
@@ -783,7 +804,7 @@ function bind() {
   mode.addEventListener('change', () => {
     preferred.mode = mode.value;
     write(MODE_KEY, mode.value);
-    if (!state.current) $('meta').textContent = `${mode.value === 'agent' ? '智能体' : '流水线'} · 准备就绪`;
+    if (!state.current) $('meta').textContent = mode.value === 'agent' ? '智能体' : '流水线';
   });
   effort.addEventListener('change', () => {
     preferred.effort = effort.value;
@@ -814,9 +835,10 @@ async function init() {
   preferred.effort = EFFORTS.includes(read(EFFORT_KEY)) ? read(EFFORT_KEY) : 'none';
   bind();
   renderPrompts();
-  setInspector(read(INSPECTOR_KEY) !== '0', { remember: false });
+  const savedInspector = read(INSPECTOR_KEY);
+  setInspector(savedInspector ? savedInspector === '1' : isWide(), { remember: false });
   $('portal-status').hidden = false;
-  $('portal-status-text').textContent = '正在读取图谱状态…';
+  $('portal-status-text').textContent = '连接图谱中…';
   await refreshList();
   try {
     const config = await api('/api/config');
@@ -825,11 +847,12 @@ async function init() {
       $('pref-effort').value = preferred.effort;
     }
   } catch (error) {
-    /* keep the default */
+    /* keep default */
   }
 
   const params = new URLSearchParams(location.search);
   if (params.get('screen') === 'quiz') show('quiz', { focus: false });
+  else if (params.get('screen') === 'infer') show('infer', { focus: false });
   else if (params.get('node')) {
     const label = params.get('label');
     await openNode(KNOWN_LABELS.includes(label) ? label : 'Disease', params.get('node'));
@@ -839,7 +862,7 @@ async function init() {
     if (await openConversation(id) && params.has('turn')) {
       const index = Number(params.get('turn'));
       const turn = state.view?.turns[index];
-      if (turn) showTurnGraph(id, index, turn.question);
+      if (turn) showTurnGraph(id, index);
     }
   } else show('portal', { focus: false });
 }

@@ -216,7 +216,8 @@ def main(argv=None):
                     console = Console(style, out=sys.stdout, err=sys.stderr,
                                       show=args.show_cypher or args.show_reasoning,
                                       live=interactive and sys.stdout.isatty())
-                with OpenAI(api_key=api_key, base_url='https://api.deepseek.com', timeout=60, max_retries=1) as client:
+                base_url = os.getenv('DEEPSEEK_BASE_URL', '').strip() or 'https://api.deepseek.com'
+                with OpenAI(api_key=api_key, base_url=base_url, timeout=60, max_retries=1) as client:
                     qa = QA(client, graph, mode=args.mode, reasoning_effort=reasoning_effort,
                             multi_turn=multi_turn, history=replay_turns(source), on_record=on_record,
                             on_query=console.query if console else (_trace_query if args.show_cypher else None),

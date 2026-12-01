@@ -72,6 +72,39 @@ class Conversations:
         conversations.sort(key=lambda item: item["updated_at"], reverse=True)
         return conversations
 
+    def consultations(self):
+        """Non-empty conversations with their question list, newest first, for history inference."""
+        if not self.directory.is_dir():
+            return []
+        items = []
+        for path in self.directory.glob("*.jsonl"):
+            conversation_id = path.stem
+            if not _ID.fullmatch(conversation_id):
+                continue
+            try:
+                header, turns = load_display(path)
+                if not turns:
+                    continue
+                summary = self._summary(conversation_id, path, header, turns)
+                summary["questions"] = [t["question"] for t in turns if isinstance(t.get("question"), str)]
+                items.append(summary)
+            except (RecordError, OSError):
+                continue
+        items.sort(key=lambda item: item["updated_at"], reverse=True)
+        return items
+
+    def turns_of(self, conversation_ids):
+        """Collect raw recorded turns across the requested conversation IDs in chronological order."""
+        collected = []
+        seen = set()
+        for cid in conversation_ids:
+            if cid in seen:
+                continue
+            seen.add(cid)
+            _, _, turns = self._read(cid)
+            collected.extend(turns)
+        return collected
+
     def create(self, mode, effort):
         if mode not in MODES:
             raise ConversationError("模式必须是 workflow 或 agent。")

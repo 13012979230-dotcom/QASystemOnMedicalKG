@@ -18,6 +18,7 @@ from openai import OpenAI
 from pydantic import BaseModel, field_validator
 
 import graph_explore
+from consultation_insight import build_consultation_report, stream_consultation_advice
 from cypher_graph import CypherGraph, GraphQueryError
 from llm_qa import MAX_QUESTION_CHARS, QA, QAError
 from session_record import EFFORTS
@@ -77,6 +78,26 @@ class NewTurn(BaseModel):
         return value
 
 
+class InferRequest(BaseModel):
+    conversation_ids: list[str] = []
+    extra_text: str = ""
+
+    @field_validator("conversation_ids")
+    @classmethod
+    def _cap_ids(cls, value):
+        if len(value) > 20:
+            raise ValueError("一次最多选择 20 条历史会话。")
+        return value
+
+    @field_validator("extra_text")
+    @classmethod
+    def _cap_extra(cls, value):
+        value = value.strip()
+        if len(value) > 1000:
+            raise ValueError("补充说明请控制在 1000 字以内。")
+        return value
+
+
 def create_app(*, client, graph, sessions_dir, search=None, quiz_rng=None):
     """``search(keyword, label=None)`` resolves colloquial names for the model; without it the
     agent has no search tool and the workflow corrects failed queries without name hints."""
@@ -94,7 +115,10 @@ def create_app(*, client, graph, sessions_dir, search=None, quiz_rng=None):
 
     @app.get("/")
     def index():
-        return FileResponse(_WEB_ROOT / "index.html", headers={"Content-Security-Policy": _CSP})
+        return FileResponse(
+            _WEB_ROOT / "index.html",
+            headers={"Cache-Control": "no-cache", "Content-Security-Policy": _CSP},
+        )
 
     @app.get("/api/config")
     def config():
@@ -104,6 +128,59 @@ def create_app(*, client, graph, sessions_dir, search=None, quiz_rng=None):
     @app.get("/api/conversations")
     def list_conversations():
         return {"conversations": conversations.list()}
+
+    @app.get("/api/consultations")
+    def list_consultations():
+        return {"consultations": conversations.consultations()}
+
+    @app.post("/api/infer")
+    def infer_consultation(body: InferRequest):
+        try:
+            ids = body.conversation_ids
+            if not ids and not body.extra_text:
+                ids = [item["id"] for item in conversations.consultations()[:5]]
+            turns = conversations.turns_of(ids) if ids else []
+        except ConversationError as error:
+            raise HTTPException(error.status, str(error)) from None
+        if not turns and not body.extra_text:
+            raise HTTPException(422, "暂无历史咨询记录，请先提问或输入症状描述。")
+
+        events = queue.Queue()
+
+        def work():
+            try:
+                report = build_consultation_report(
+                    client, graph, turns=turns, extra_text=body.extra_text,
+                    on_status=lambda text: events.put(("status", {"text": text})),
+                )
+                events.put(("report", report))
+                events.put(("status", {"text": "正在生成就医与生活指导建议"}))
+                stream_consultation_advice(
+                    client, report,
+                    on_text=lambda delta: events.put(("text", {"delta": delta})),
+                )
+                events.put(("done", {"ok": True}))
+            except GraphQueryError as error:
+                events.put(("error", {"message": str(error)}))
+            except QAError as error:
+                events.put(("error", {"message": str(error), "kind": getattr(error, "kind", "response")}))
+            except Exception:
+                traceback.print_exc()
+                events.put(("error", {"message": "反向推测意外中断，请重试。"}))
+            finally:
+                events.put(("close", None))
+
+        threading.Thread(target=work, daemon=True).start()
+
+        def stream():
+            while True:
+                kind, payload = events.get()
+                if kind == "close":
+                    return
+                yield f"event: {kind}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+        return StreamingResponse(stream(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
     @app.post("/api/conversations", status_code=201)
     def create_conversation(body: NewConversation):
@@ -238,7 +315,8 @@ def main(argv=None):
         print(f"问答失败：{error}", file=sys.stderr)
         return 1
 
-    client = OpenAI(api_key=api_key, base_url="https://api.deepseek.com", timeout=60, max_retries=1)
+    base_url = os.getenv("DEEPSEEK_BASE_URL", "").strip() or "https://api.deepseek.com"
+    client = OpenAI(api_key=api_key, base_url=base_url, timeout=60, max_retries=1)
     app = create_app(
         client=client, graph=graph, sessions_dir=_SESSIONS,
         search=lambda keyword, label=None: graph_explore.search_nodes(graph, keyword, label))
