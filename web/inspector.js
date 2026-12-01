@@ -1,6 +1,4 @@
-/* 右侧图谱面板：搜索节点、展示本轮依据子图与知识卡片。
- * 动态文本一律经 textContent 写入。
- */
+/* 右侧图谱面板：搜索节点、依据子图与知识卡片。 */
 
 import { createGraphView, swatch, typeOf, typesIn } from './graph-view.js';
 
@@ -47,8 +45,6 @@ export function createInspector(root, { api, onAsk }) {
   }
   for (const tab of tabs) tab.addEventListener('click', () => setTab(tab.dataset.tab));
 
-  /* ---------- 依据图谱 ---------- */
-
   function showEvidence(data, { title = '依据图谱' } = {}) {
     setTab('graph');
     const nodes = data?.nodes || [];
@@ -62,18 +58,13 @@ export function createInspector(root, { api, onAsk }) {
     legend.replaceChildren();
     const byId = new Map(nodes.map((node) => [node.id, node]));
     const rows = new Map();
-    const shown = new Map();
     for (const edge of edges) {
       const hubId = byId.get(edge.from)?.hub ? edge.from : edge.to;
       const other = byId.get(edge.from === hubId ? edge.to : edge.from);
       if (!hubId || !other) continue;
-      const hubName = byId.get(hubId).name;
-      const link = `${hubName}|${edge.type}|${edge.direction}`;
       const key = `${hubId}|${edge.title}`;
-      if (!rows.has(key)) rows.set(key, { title: edge.title, hub: hubName, links: new Set(), names: [] });
+      if (!rows.has(key)) rows.set(key, { title: edge.title, names: [] });
       rows.get(key).names.push(other);
-      rows.get(key).links.add(link);
-      shown.set(link, (shown.get(link) || 0) + 1);
     }
     if (!nodes.length) {
       find('graph-groups').replaceChildren();
@@ -84,34 +75,17 @@ export function createInspector(root, { api, onAsk }) {
       item.append(swatch(type.label), document.createTextNode(type.name));
       legend.append(item);
     }
-    const key = (dim, label) => {
-      const item = el('span');
-      const mark = el('i', `key${dim ? ' is-dim' : ''}`);
-      item.append(mark, document.createTextNode(label));
-      return item;
-    };
-    legend.append(key(false, '本轮证据'), key(true, '邻居'));
 
     const groups = find('graph-groups');
     groups.replaceChildren();
     for (const row of rows.values()) {
       const section = el('section', 'group');
-      const extra = (data.truncated || [])
-        .filter((item) => row.links.has(`${item.name}|${item.type}|${item.direction}`))
-        .reduce((sum, item) => sum + Math.max(0, item.total - (shown.get(`${item.name}|${item.type}|${item.direction}`) || 0)), 0);
-      const heading = el('h3');
-      heading.append(
-        document.createTextNode(row.title),
-        el('span', null, extra ? `${row.names.length} / ${row.names.length + extra}` : `${row.names.length}`),
-      );
       const chips = el('div', 'chips');
       for (const node of row.names) chips.append(chip(node, () => showCard(node.label, node.name)));
-      section.append(heading, chips);
+      section.append(el('h3', null, row.title), chips);
       groups.append(section);
     }
   }
-
-  /* ---------- 知识卡片 ---------- */
 
   async function showCard(label, name) {
     setTab('card');
@@ -167,24 +141,19 @@ export function createInspector(root, { api, onAsk }) {
 
     const sections = card.groups.map((group) => {
       const section = el('section', 'group');
-      const heading = el('h3');
-      heading.append(document.createTextNode(group.label), el('span', null, `${group.total}`));
       const chips = el('div', 'chips');
       for (const neighbour of group.names) chips.append(chip({ label: group.target, name: neighbour }, () => showCard(group.target, neighbour)));
-      section.append(heading, chips);
+      section.append(el('h3', null, group.label), chips);
       return section;
     });
     body.replaceChildren(
       title,
-      el('div', 'card-sub', `${typeOf({ label: card.label }).name} · ${card.facts} 条关联`),
       frame,
       legend,
       properties,
       ...sections,
     );
   }
-
-  /* ---------- 搜索 ---------- */
 
   const input = find('lookup-input');
   const results = find('lookup-results');

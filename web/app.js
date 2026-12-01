@@ -1,8 +1,4 @@
-/* 医学知识图谱问答 · 界面逻辑
- *
- * 四个视图：门户首页、问答工作台、历史咨询反向推测、猜疾病。
- * 所有统计数字均实时读取自 /api/status；所有动态文本均通过 textContent 写入。
- */
+/* 医学知识图谱问答 · 界面逻辑 */
 
 import { TYPES, createGraphView, swatch } from './graph-view.js';
 import { createInfer } from './infer.js';
@@ -33,12 +29,11 @@ const EXAMPLES = ['乳腺癌的症状有哪些？', '腰疼可能是哪些疾病
 const FEATURED = ['肺炎', '糖尿病', '高血压', '感冒'];
 const KNOWN_LABELS = Object.keys(TYPES);
 
-/* ---------- helpers ---------- */
-
-function el(tag, className, text) {
+function el(tag, className, content) {
   const node = document.createElement(tag);
   if (className) node.className = className;
-  if (text !== undefined) node.textContent = text;
+  if (content instanceof Node) node.append(content);
+  else if (content !== undefined) node.textContent = content;
   return node;
 }
 
@@ -49,25 +44,6 @@ function svgEl(tag, attrs = {}) {
 }
 
 const format = (value) => (value == null ? '—' : Number(value).toLocaleString('en-US'));
-
-const compact = (value) => (value >= 1000 ? `${(value / 1000).toFixed(1).replace(/\.0$/, '')}k` : String(value));
-
-function usageText(usage) {
-  if (!usage) return '';
-  const parts = [];
-  if (usage.elapsed_ms != null) parts.push(`${(usage.elapsed_ms / 1000).toFixed(1)}s`);
-  if (usage.prompt_tokens != null || usage.completion_tokens != null) {
-    parts.push(`${compact((usage.prompt_tokens || 0) + (usage.completion_tokens || 0))} tokens`);
-  }
-  return parts.join(' · ');
-}
-
-const metaText = (view) => {
-  if (!view) return '';
-  const mode = view.mode === 'agent' ? '智能体' : '流水线';
-  const effort = !view.effort || view.effort === 'none' ? '' : ` · 推理 ${view.effort}`;
-  return `${mode}${effort}`;
-};
 
 function read(key) {
   try {
@@ -81,7 +57,7 @@ function write(key, value) {
   try {
     localStorage.setItem(key, value);
   } catch (error) {
-    /* ignore unavailable storage */
+    /* ignore */
   }
 }
 
@@ -113,8 +89,7 @@ function scrollToBottom(force) {
 
 function autoGrow() {
   const input = $('input');
-  const lines = Math.min(5, Math.max(1, input.value.split('\n').length));
-  input.rows = lines;
+  input.rows = Math.min(5, Math.max(1, input.value.split('\n').length));
 }
 
 function showError(message) {
@@ -218,7 +193,7 @@ async function refreshStatus() {
     if (sequence !== statusRequest) return;
     pill.hidden = false;
     pill.classList.remove('is-off');
-    text.textContent = `只读在线 · ${format(status.graph.nodes)} 节点`;
+    text.textContent = '图谱在线';
     const values = [status.graph.nodes, status.graph.relationships, status.graph.labels?.Disease];
     [...$('portal-stats').querySelectorAll('.stat dd')].forEach((tile, index) => { tile.textContent = format(values[index]); });
     renderRank(status.top_diseases || []);
@@ -233,7 +208,7 @@ async function refreshStatus() {
     if (sequence !== statusRequest) return;
     pill.hidden = false;
     pill.classList.add('is-off');
-    text.textContent = `图谱离线`;
+    text.textContent = '图谱离线';
   }
 }
 
@@ -244,7 +219,6 @@ function renderRank(items) {
   items.forEach((item, index) => {
     const button = el('button');
     button.type = 'button';
-    button.title = `查看「${item.name}」`;
     const pct = Math.max(6, Math.round((item.facts / top) * 100));
     const barSvg = svgEl('svg', { class: 'rank-bar', viewBox: '0 0 100 6', preserveAspectRatio: 'none', 'aria-hidden': 'true' });
     barSvg.append(
@@ -258,9 +232,7 @@ function renderRank(items) {
       el('span', 'facts', format(item.facts)),
     );
     button.addEventListener('click', () => openNode('Disease', item.name));
-    const row = el('li');
-    row.append(button);
-    list.append(row);
+    list.append(el('li', null, button));
   });
 }
 
@@ -270,7 +242,7 @@ function renderPrompts() {
   for (const question of PROMPTS) {
     const button = el('button');
     button.type = 'button';
-    button.append(el('span', 'prompt-title', question));
+    button.append(el('span', null, question));
     const arrow = svgEl('svg', { viewBox: '0 0 20 20', 'aria-hidden': 'true' });
     arrow.append(svgEl('path', {
       d: 'M4 10h12M11 5l5 5-5 5',
@@ -282,9 +254,7 @@ function renderPrompts() {
     }));
     button.append(arrow);
     button.addEventListener('click', () => fillQuestion(question));
-    const row = el('li');
-    row.append(button);
-    list.append(row);
+    list.append(el('li', null, button));
   }
 }
 
@@ -311,13 +281,13 @@ function renderList() {
   history.replaceChildren();
   if (!state.conversations.length) {
     history.append(el('div', 'history-empty', '暂无对话'));
+    return;
   }
   for (const conversation of state.conversations) {
     const item = el('div', `history-item${conversation.id === state.current ? ' active' : ''}`);
     const open = el('button', 'open', conversation.title);
     open.type = 'button';
     open.title = conversation.title;
-    if (conversation.turn_count) open.append(el('small', null, `${conversation.turn_count}`));
     open.addEventListener('click', async () => {
       document.body.classList.remove('sidebar-open');
       removeBackdrop('sidebar');
@@ -362,7 +332,6 @@ function renderConversation() {
   const thread = $('thread');
   const near = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 160;
   $('title').textContent = view.title;
-  $('meta').textContent = metaText(view);
   state.pending = Boolean(view.pending);
   const inner = $('thread-inner');
   inner.replaceChildren();
@@ -382,7 +351,6 @@ function resetToEmpty() {
   state.pending = false;
   clearTimeout(state.poll);
   $('title').textContent = '新对话';
-  $('meta').textContent = preferred.mode === 'agent' ? '智能体' : '流水线';
   $('thread-inner').replaceChildren(emptyBox());
   updateComposer();
   renderList();
@@ -430,7 +398,6 @@ async function createConversation() {
   state.view = { ...data.conversation, turns: [], resumable: true, resume_error: null };
   syncUrl();
   $('title').textContent = state.view.title;
-  $('meta').textContent = metaText(state.view);
   $('thread-inner').replaceChildren();
   await refreshList();
   return state.current;
@@ -476,7 +443,7 @@ function renderPending(pending) {
   wrap.append(el('div', 'question', pending.question));
   const card = el('div', 'answer-card');
   const status = el('div', 'status-line');
-  status.append(el('span', 'spinner'), document.createTextNode('正在生成回答…'));
+  status.append(el('span', 'spinner'), document.createTextNode('正在生成…'));
   card.append(status);
   wrap.append(card);
   return wrap;
@@ -499,7 +466,7 @@ function staticChip(node) {
 function renderStep(step) {
   if (step.kind === 'reasoning') {
     const details = el('details', 'step');
-    details.append(el('summary', null, `推理 · ${step.text.length} 字`), el('pre', null, step.text));
+    details.append(el('summary', null, '思考'), el('pre', null, step.text));
     return details;
   }
   const box = el('div', 'step');
@@ -509,7 +476,7 @@ function renderStep(step) {
     box.append(head);
     const chips = el('div', 'chips');
     for (const node of step.candidates || []) chips.append(staticChip(node));
-    box.append(chips.childNodes.length ? chips : el('span', 'step-label', '无匹配节点'));
+    box.append(chips.childNodes.length ? chips : el('span', 'step-label', '无匹配'));
     return box;
   }
   if (step.kind === 'repair') {
@@ -519,17 +486,16 @@ function renderStep(step) {
       box.append(field(attempt.outcome || '', attempt.cypher || ''));
     }
     const chips = el('div', 'chips');
-    for (const [keyword, candidates] of Object.entries(step.candidates || {})) {
+    for (const [, candidates] of Object.entries(step.candidates || {})) {
       for (const node of candidates) chips.append(staticChip(node));
-      if (!candidates.length) chips.append(el('span', 'step-label', `“${keyword}”无候选`));
     }
-    box.append(chips);
+    if (chips.childNodes.length) box.append(chips);
     return box;
   }
   const result = step.result || {};
   const failed = typeof result.error === 'string';
   const rows = Array.isArray(result.rows) ? result.rows : [];
-  head.append(el('strong', null, failed ? '查询失败' : `Cypher · ${rows.length} 行${result.truncated ? '（截断）' : ''}`));
+  head.append(el('strong', null, failed ? '查询失败' : `查询 · ${rows.length} 行`));
   if (failed) head.append(el('span', 'fail', result.error));
   box.append(head, field('Cypher', step.cypher || ''), field('参数', JSON.stringify(step.parameters || {})));
   if (!failed) box.append(field('结果', JSON.stringify(rows, null, 1)));
@@ -539,8 +505,7 @@ function renderStep(step) {
 function renderSteps(steps) {
   const details = el('details', 'steps');
   const queries = steps.filter((step) => step.kind === 'query').length;
-  const searches = steps.filter((step) => step.kind === 'search').length;
-  details.append(el('summary', null, `检索过程 · ${queries} 次查询${searches ? ` · ${searches} 次匹配` : ''}`));
+  details.append(el('summary', null, `过程 · ${queries} 次查询`));
   const list = el('div', 'step-list');
   for (const step of steps) list.append(renderStep(step));
   details.append(list);
@@ -573,12 +538,10 @@ function renderTurn(turn, index, id, partial = '') {
   if (!turn.answer && partial) card.append(el('div', 'answer-text is-partial', partial));
   if (turn.error) card.append(el('div', 'failed', turn.error));
   else if (!turn.answer && turn.status === 'failed') card.append(el('div', 'failed', '本轮失败。'));
-  else if (!turn.answer && turn.status === 'incomplete') card.append(el('div', 'failed', '已达到图谱查询上限。'));
+  else if (!turn.answer && turn.status === 'incomplete') card.append(el('div', 'failed', '已达查询上限。'));
   if (turn.answer) card.append(el('div', 'answer-text', turn.answer));
   const foot = el('div', 'turn-foot');
-  const usage = usageText(turn.usage);
-  if (usage) foot.append(el('span', null, usage));
-  const button = el('button', 'btn small', '查看图谱依据');
+  const button = el('button', 'btn small', '依据图谱');
   button.type = 'button';
   button.addEventListener('click', () => showTurnGraph(id, index));
   foot.append(button);
@@ -594,26 +557,25 @@ function startLive(question) {
   wrap.append(el('div', 'question', question));
   const card = el('div', 'answer-card is-streaming');
   const details = el('details', 'steps');
-  const summary = el('summary', null, '检索过程');
+  const summary = el('summary', null, '过程');
   const list = el('div', 'step-list');
   details.append(summary, list);
   const status = el('div', 'status-line');
-  const statusText = document.createTextNode('正在连接图谱引擎');
+  const statusText = document.createTextNode('正在查询…');
   status.append(el('span', 'spinner'), statusText);
   card.append(details, status);
   wrap.append(card);
   $('thread-inner').append(wrap);
   scrollToBottom(true);
-  const counts = { query: 0, search: 0 };
+  let queries = 0;
   const notes = [];
   let answer = null;
   return {
     wrap, card, graph: null,
     addStep(step) {
       list.append(renderStep(step));
-      if (step.kind === 'query') counts.query += 1;
-      if (step.kind === 'search') counts.search += 1;
-      summary.textContent = `检索过程 · ${counts.query} 次查询${counts.search ? ` · ${counts.search} 次匹配` : ''}`;
+      if (step.kind === 'query') queries += 1;
+      summary.textContent = `过程 · ${queries} 次查询`;
       scrollToBottom(true);
     },
     setStatus(text) {
@@ -804,7 +766,6 @@ function bind() {
   mode.addEventListener('change', () => {
     preferred.mode = mode.value;
     write(MODE_KEY, mode.value);
-    if (!state.current) $('meta').textContent = mode.value === 'agent' ? '智能体' : '流水线';
   });
   effort.addEventListener('change', () => {
     preferred.effort = effort.value;
@@ -837,8 +798,6 @@ async function init() {
   renderPrompts();
   const savedInspector = read(INSPECTOR_KEY);
   setInspector(savedInspector ? savedInspector === '1' : isWide(), { remember: false });
-  $('portal-status').hidden = false;
-  $('portal-status-text').textContent = '连接图谱中…';
   await refreshList();
   try {
     const config = await api('/api/config');

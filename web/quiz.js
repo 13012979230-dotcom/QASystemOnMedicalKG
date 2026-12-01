@@ -1,13 +1,14 @@
-/* 猜疾病：看症状，猜疾病。题目、答案和解释都来自图谱本身。 */
+/* 猜疾病：看症状，猜疾病。 */
 
 import { createGraphView, swatch, typesIn } from './graph-view.js';
 
 const STORE = 'medical-kg-quiz';
 
-function el(tag, className, text) {
+function el(tag, className, content) {
   const node = document.createElement(tag);
   if (className) node.className = className;
-  if (text !== undefined) node.textContent = text;
+  if (content instanceof Node) node.append(content);
+  else if (content !== undefined) node.textContent = content;
   return node;
 }
 
@@ -28,11 +29,11 @@ export function createQuiz(root, { api, onOpenCard }) {
     try {
       localStorage.setItem(STORE, JSON.stringify(tally));
     } catch (error) {
-      /* ignore unavailable storage */
+      /* ignore */
     }
   }
 
-  const scoreLine = () => (tally.rounds ? `${tally.right} / ${tally.rounds} 正确` : '准备就绪');
+  const scoreLine = () => (tally.rounds ? `${tally.right} / ${tally.rounds}` : '');
 
   function shell() {
     const head = el('header', 'quiz-head');
@@ -45,7 +46,7 @@ export function createQuiz(root, { api, onOpenCard }) {
     return { left, right };
   }
 
-  const placeholder = () => el('div', 'panel quiz-placeholder', '作答后展示该疾病的症状关联图谱');
+  const placeholder = () => el('div', 'panel quiz-placeholder', '作答后展示症状图谱');
 
   const retry = (again) => {
     const button = el('button', 'btn', '重试');
@@ -70,7 +71,7 @@ export function createQuiz(root, { api, onOpenCard }) {
       button.addEventListener('click', () => pick(name, left, right));
       options.append(button);
     });
-    left.replaceChildren(el('h2', null, '以下 4 个症状对应哪种疾病？'), clues, options);
+    left.replaceChildren(el('h2', null, '以下 4 个症状属于哪种疾病？'), clues, options);
     right.replaceChildren(placeholder());
   }
 
@@ -93,13 +94,13 @@ export function createQuiz(root, { api, onOpenCard }) {
       const value = button.dataset.name;
       button.classList.toggle('is-right', value === result.answer);
       button.classList.toggle('is-wrong', value === name && !result.correct);
-      button.querySelector('.mark').textContent = value === result.answer ? '答案' : value === name ? '已选' : '';
+      button.querySelector('.mark').textContent = value === result.answer ? '答案' : value === name ? '你的选择' : '';
     }
 
     const verdict = el('div', `verdict ${result.correct ? 'is-right' : 'is-wrong'}`);
-    verdict.append(el('strong', null, result.correct ? `回答正确：${result.answer}` : `正确答案：${result.answer}`));
+    verdict.append(el('strong', null, result.correct ? `答对了：${result.answer}` : `正确答案：${result.answer}`));
     if (!result.correct && result.shared.length) {
-      verdict.append(el('span', null, `「${name}」与答案共有症状：${result.shared.join('、')}`));
+      verdict.append(el('span', null, `共有症状：${result.shared.join('、')}`));
     }
     const actions = el('div', 'actions');
     const next = el('button', 'btn primary', '下一题');
@@ -113,7 +114,7 @@ export function createQuiz(root, { api, onOpenCard }) {
     left.append(verdict);
 
     const sidePanel = el('div', 'panel flush');
-    sidePanel.append(el('h2', null, `${result.answer} · 关联症状`));
+    sidePanel.append(el('h2', null, result.answer));
     const frame = el('div', 'graph-frame');
     const view = createGraphView(frame, { onClick: (node) => onOpenCard(node.label, node.name) });
     view.render(payload.graph);

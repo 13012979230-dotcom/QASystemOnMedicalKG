@@ -1,6 +1,4 @@
-/* 历史咨询反向推测：整合历史会话线索，在只读图谱中反向匹配潜在疾病并生成就医与生活建议。
- * 所有动态文本均通过 textContent 写入，严格遵循 CSP 策略。
- */
+/* 历史咨询反向推测：严格遵循 PR #6 视觉风格与 CSP 策略。 */
 
 import { createGraphView, swatch, typesIn } from './graph-view.js';
 
@@ -40,16 +38,16 @@ export function createInfer(root, { api, errorMessage, onOpenCard }) {
   let extraValue = '';
   let refs = null;
 
-  function entityChip(label, name, extraClass = '') {
-    const btn = el('button', `chip${extraClass ? ` ${extraClass}` : ''}`);
+  function entityChip(label, name) {
+    const btn = el('button', 'chip');
     btn.type = 'button';
     btn.append(swatch(label), document.createTextNode(name));
     btn.addEventListener('click', () => onOpenCard(label, name));
     return btn;
   }
 
-  function plainTag(text, extraClass = '') {
-    return el('span', `tag-pill${extraClass ? ` ${extraClass}` : ''}`, text);
+  function plainTag(text) {
+    return el('span', 'tag-pill', text);
   }
 
   function ensureShell() {
@@ -59,7 +57,7 @@ export function createInfer(root, { api, errorMessage, onOpenCard }) {
     const side = el('aside', 'infer-side');
     const historyPanel = el('section', 'panel infer-panel');
     const head = el('div', 'infer-panel-head');
-    head.append(el('h2', null, '历史咨询记录'));
+    head.append(el('h2', null, '历史咨询'));
     const tools = el('div', 'infer-mini-actions');
     const selectAll = el('button', 'link-btn', '全选');
     selectAll.type = 'button';
@@ -73,9 +71,9 @@ export function createInfer(root, { api, errorMessage, onOpenCard }) {
     const extraPanel = el('section', 'panel infer-panel');
     extraPanel.append(el('h2', null, '补充症状'));
     const textarea = el('textarea', 'infer-textarea');
-    textarea.rows = 3;
-    textarea.placeholder = '输入当前症状或不适，如：口渴、多尿、乏力…';
-    textarea.setAttribute('aria-label', '补充症状描述');
+    textarea.rows = 2;
+    textarea.placeholder = '补充症状（可选）';
+    textarea.setAttribute('aria-label', '补充症状');
     const presets = el('div', 'preset-row');
     for (const item of PRESETS) {
       const btn = el('button', 'preset-chip', item.label);
@@ -94,10 +92,7 @@ export function createInfer(root, { api, errorMessage, onOpenCard }) {
 
     const main = el('section', 'infer-main');
     const empty = el('div', 'panel infer-empty');
-    empty.append(
-      el('h2', null, '基于历史咨询进行反向推测'),
-      el('p', null, '勾选左侧咨询记录或补充症状，自动匹配潜在疾病并生成就医与生活建议。'),
-    );
+    empty.append(el('h2', null, '选择左侧咨询记录或症状开始推测'));
     main.append(empty);
 
     layout.append(side, main);
@@ -127,7 +122,7 @@ export function createInfer(root, { api, errorMessage, onOpenCard }) {
     if (!refs) return;
     const hasInput = selected.size > 0 || extraValue.trim().length > 0;
     refs.runBtn.disabled = busy || !hasInput;
-    refs.runBtn.textContent = busy ? '正在推测…' : '开始反向推测';
+    refs.runBtn.textContent = busy ? '推测中…' : '开始反向推测';
   }
 
   function renderConsultations() {
@@ -135,7 +130,7 @@ export function createInfer(root, { api, errorMessage, onOpenCard }) {
     list.replaceChildren();
     tools.hidden = consultations.length === 0;
     if (!consultations.length) {
-      list.append(el('div', 'consult-empty', '暂无历史咨询，可在下方直接输入或点选症状。'));
+      list.append(el('div', 'consult-empty', '暂无历史记录'));
       return;
     }
     for (const item of consultations) {
@@ -149,31 +144,20 @@ export function createInfer(root, { api, errorMessage, onOpenCard }) {
         card.classList.toggle('is-selected', checkbox.checked);
         syncRunButton();
       });
-      const body = el('div', 'consult-body');
-      const top = el('div', 'consult-top');
-      top.append(el('strong', null, item.title), el('span', 'consult-count', `${item.turn_count} 轮`));
-      body.append(top);
-      const questions = (item.questions || []).filter((q) => q !== item.title).slice(0, 2);
-      if (questions.length) {
-        const preview = el('div', 'consult-questions');
-        for (const q of questions) preview.append(el('span', null, q));
-        body.append(preview);
-      }
-      card.append(checkbox, body);
+      const title = el('span', 'consult-title', item.title);
+      title.title = item.title;
+      card.append(checkbox, title);
       list.append(card);
     }
   }
 
-  function adviceGroup(title, nodes, label, chipClass = '') {
+  function adviceGroup(title, nodes, label) {
+    if (!nodes || !nodes.length) return null;
     const block = el('div', 'advice-block');
     block.append(el('h3', null, title));
-    if (!nodes || !nodes.length) {
-      block.append(el('span', 'muted-text', '暂无记录'));
-      return block;
-    }
     const row = el('div', 'chips');
     for (const name of nodes) {
-      row.append(label ? entityChip(label, name, chipClass) : plainTag(name, chipClass));
+      row.append(label ? entityChip(label, name) : plainTag(name));
     }
     block.append(row);
     return block;
@@ -205,49 +189,42 @@ export function createInfer(root, { api, errorMessage, onOpenCard }) {
     const wrap = el('div', 'infer-results');
 
     const clueBar = el('section', 'panel clue-bar');
-    const clueHead = el('div', 'section-head');
-    clueHead.append(el('h2', null, '识别线索'));
+    clueBar.append(el('div', 'section-head', el('h2', null, '识别线索')));
     const clueChips = el('div', 'chips');
     for (const sym of report.symptoms || []) clueChips.append(entityChip('Symptom', sym));
     for (const dis of report.mentioned_diseases || []) clueChips.append(entityChip('Disease', dis));
     if (!clueChips.childNodes.length) {
-      clueChips.append(el('span', 'muted-text', '未匹配到标准症状实体'));
+      clueChips.append(el('span', 'muted-text', '未匹配到症状节点'));
     }
-    clueBar.append(clueHead, clueChips);
+    clueBar.append(clueChips);
     wrap.append(clueBar);
 
     const candidates = report.candidates || [];
     if (candidates.length) {
       const candSection = el('section', 'panel');
-      candSection.append(el('div', 'section-head', el('h2', null, '反向推测候选方向')));
+      candSection.append(el('div', 'section-head', el('h2', null, '候选疾病')));
       const grid = el('div', 'cand-grid');
       candidates.forEach((cand, idx) => {
         const card = el('article', 'cand-card');
         const top = el('div', 'cand-top');
         const titleWrap = el('div', 'cand-title');
         titleWrap.append(
-          el('span', 'cand-rank', `0${idx + 1}`),
+          el('span', 'cand-rank', String(idx + 1).padStart(2, '0')),
           el('h3', null, cand.name),
         );
         const openBtn = el('button', 'btn small', '知识卡片');
         openBtn.type = 'button';
         openBtn.addEventListener('click', () => onOpenCard('Disease', cand.name));
         top.append(titleWrap, openBtn);
+        card.append(top);
 
-        const badgeRow = el('div', 'cand-badges');
-        badgeRow.append(
-          plainTag(cand.hits ? `重合症状 ${cand.hits} 项` : '历史提及疾病', 'is-highlight'),
-        );
-        for (const dept of (cand.departments || []).slice(0, 2)) {
-          badgeRow.append(plainTag(dept));
-        }
-        card.append(top, badgeRow);
-
+        const matchedRow = el('div', 'chips');
         if (cand.matched && cand.matched.length) {
-          const matchedRow = el('div', 'chips');
           for (const s of cand.matched) matchedRow.append(entityChip('Symptom', s));
-          card.append(matchedRow);
+        } else {
+          matchedRow.append(plainTag('历史提及'));
         }
+        card.append(matchedRow);
         grid.append(card);
       });
       candSection.append(grid);
@@ -255,30 +232,35 @@ export function createInfer(root, { api, errorMessage, onOpenCard }) {
 
       const adviceGrid = el('div', 'advice-grid');
       const visit = report.visit || {};
-      const visitCard = el('section', 'panel advice-card is-visit');
-      visitCard.append(
-        el('div', 'section-head', el('h2', null, '就医建议')),
-        adviceGroup('建议就诊科室', visit.departments, 'Department'),
-        adviceGroup('建议咨询检查', visit.checks, 'Check'),
-        adviceGroup('常见治疗方式', visit.cure_ways, null),
-        adviceGroup('需留意并发症', visit.complications, 'Disease'),
-      );
+      const visitCard = el('section', 'panel advice-card');
+      visitCard.append(el('div', 'section-head', el('h2', null, '就医建议')));
+      for (const block of [
+        adviceGroup('就诊科室', visit.departments, 'Department'),
+        adviceGroup('诊断检查', visit.checks, 'Check'),
+        adviceGroup('治疗方式', visit.cure_ways, null),
+        adviceGroup('并发症', visit.complications, 'Disease'),
+      ]) {
+        if (block) visitCard.append(block);
+      }
 
       const life = report.lifestyle || {};
-      const lifeCard = el('section', 'panel advice-card is-life');
-      lifeCard.append(
-        el('div', 'section-head', el('h2', null, '生活与饮食建议')),
-        adviceGroup('宜吃食物', life.do_eat, 'Food', 'is-good'),
-        adviceGroup('忌吃食物', life.no_eat, 'Food', 'is-warn'),
+      const lifeCard = el('section', 'panel advice-card');
+      lifeCard.append(el('div', 'section-head', el('h2', null, '生活建议')));
+      for (const block of [
+        adviceGroup('宜吃', life.do_eat, 'Food'),
+        adviceGroup('忌吃', life.no_eat, 'Food'),
         adviceGroup('推荐食谱', life.recipes, 'Food'),
-      );
+      ]) {
+        if (block) lifeCard.append(block);
+      }
       if (life.prevents && life.prevents.length) {
         const prevBlock = el('div', 'advice-block');
-        prevBlock.append(el('h3', null, '日常预防调护'));
+        prevBlock.append(el('h3', null, '日常预防'));
         const prevList = el('div', 'prevent-list');
-        for (const item of life.prevents) {
+        for (const item of life.prevents.slice(0, 2)) {
+          const shortText = item.text.length > 90 ? `${item.text.slice(0, 90)}…` : item.text;
           const row = el('p', 'prevent-item');
-          row.append(el('strong', null, `${item.disease}：`), document.createTextNode(item.text));
+          row.append(el('strong', null, `${item.disease}：`), document.createTextNode(shortText));
           prevList.append(row);
         }
         prevBlock.append(prevList);
@@ -293,7 +275,7 @@ export function createInfer(root, { api, errorMessage, onOpenCard }) {
     const graphNodes = report.graph?.nodes || [];
     if (graphNodes.length) {
       const graphPanel = el('section', 'panel infer-graph-panel');
-      graphPanel.append(el('div', 'section-head', el('h2', null, '反向推测依据图谱')));
+      graphPanel.append(el('div', 'section-head', el('h2', null, '依据图谱')));
       const frame = el('div', 'graph-frame');
       const gv = createGraphView(frame, { onClick: (node) => onOpenCard(node.label, node.name) });
       gv.render(report.graph);
@@ -322,9 +304,9 @@ export function createInfer(root, { api, errorMessage, onOpenCard }) {
     syncRunButton();
 
     const streamCard = el('section', 'panel synthesis-card is-streaming');
-    streamCard.append(el('div', 'section-head', el('h2', null, '综合健康参考建议')));
+    streamCard.append(el('div', 'section-head', el('h2', null, '综合建议')));
     const statusLine = el('div', 'status-line');
-    const statusText = document.createTextNode('正在连接图谱与分析引擎…');
+    const statusText = document.createTextNode('正在分析…');
     statusLine.append(el('span', 'spinner'), statusText);
     const streamBody = el('div', 'synthesis-body');
     streamCard.append(statusLine, streamBody);
